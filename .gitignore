@@ -1,0 +1,13 @@
+# Generated or private
+output/
+results/
+archive/
+data/beca-s1_wearable_occlusions/
+
+# Python / tooling
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.vscode/
+~$*
+Thumbs.db

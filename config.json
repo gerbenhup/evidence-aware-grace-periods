@@ -1,0 +1,144 @@
+{
+    "paths": {
+        "data_file": "data/beca-s1_wearable_occlusions/dataset.h5",
+        "participants_file": "output/participants.csv",
+        "user_response_file": "data/beca-s7_alarm_response/response_time_survival.csv",
+        "output_dir": "output",
+        "results_dir": "results"
+    },
+    "seed": {
+        "base_seed": 20260928
+    },
+    "data": {
+        "L": 32
+    },
+    "cv": {
+        "k": 10,
+        "r": 5,
+        "n_val": 18
+    },
+    "detector": {
+        "dm_trials": 1,
+        "ppg_fc": [
+            0.5,
+            10.0
+        ],
+        "acc_fc": 0.2,
+        "sw_window": 64,
+        "acc_std_rest_threshold": 0.02,
+        "c_percentile": 10.0,
+        "min_ns": 10,
+        "max_ns": 100,
+        "batch_size": 64,
+        "steps_per_epoch": 100,
+        "val_steps": 100,
+        "max_epochs": 1000,
+        "early_stopping_patience": 10,
+        "learning_rate": 0.001,
+        "focal_gamma": 3.0,
+        "calibration_batches": 1000
+    },
+    "model": {
+        "lambda_": 0.000823,
+        "T": 31536000.0,
+        "D": 600.0,
+        "delta_t": 1.0
+    },
+    "simulation": {
+        "alarm_margin": [
+            -10.0,
+            90.0
+        ],
+        "replications": 100,
+        "test_replications": 100,
+        "rep_block": 250
+    },
+    "objectives": {
+        "minimization": {
+            "LA_sensitivity": false,
+            "LA_false_alarm_rate": true,
+            "EMSA_sensitivity": false,
+            "EMSA_false_alarm_rate": true,
+            "EMS_response_time": true
+        },
+        "clinical_ideal": {
+            "LA_sensitivity": 1.0,
+            "LA_false_alarm_rate": 0.0,
+            "EMSA_sensitivity": 1.0,
+            "EMSA_false_alarm_rate": 0.0,
+            "EMS_response_time": -10.0
+        },
+        "clinical_nadir": {
+            "LA_sensitivity": 0.0,
+            "LA_false_alarm_rate": 0.00011574074074074075,
+            "EMSA_sensitivity": 0.0,
+            "EMSA_false_alarm_rate": 0.00011574074074074075,
+            "EMS_response_time": 91.0
+        },
+        "far_floor_per_day": 0.01
+    },
+    "optimization": {
+        "pop_size": 80,
+        "sbx_eta": 1.0,
+        "sbx_prob": 0.7,
+        "pm_eta": 1.0,
+        "patience": 10,
+        "threshold": 0.0001,
+        "max_evals": 40000,
+        "pareto_tol": 1e-08,
+        "policies": {
+            "FDGP": {
+                "UILLR": [
+                    -30.0,
+                    0.0
+                ],
+                "x0": [
+                    0.0,
+                    1.0
+                ],
+                "grace_period": [
+                    0.0,
+                    60.0
+                ]
+            },
+            "EAGP": {
+                "UILLR": [
+                    -30.0,
+                    0.0
+                ],
+                "x0": [
+                    0.0,
+                    1.0
+                ],
+                "x1": [
+                    0.0,
+                    1.0
+                ],
+                "x2": [
+                    0.0,
+                    1.0
+                ],
+                "x3": [
+                    0.0,
+                    1.0
+                ]
+            }
+        }
+    },
+    "analysis": {
+        "alpha": 0.05,
+        "r2_directions": 1000,
+        "attainment_grid_points": 200,
+        "band_range_s": [
+            0,
+            90
+        ],
+        "band_step_s": 0.5,
+        "min_feasible_fraction": 0.5
+    },
+    "runtime": {
+        "threads": 8,
+        "gpu": null,
+        "gpu_memory_limit_mb": 8192
+    }
+}
