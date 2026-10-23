@@ -1,4 +1,4 @@
-# Bayesian alarm policies for OHCA detection (EAGP vs FDGP)
+# Evidence-Aware Grace Periods for Smartwatch-Based Out-of-Hospital Cardiac Arrest Detection
 
 Code for the comparison of two Bayesian alarm policies for out-of-hospital cardiac arrest (OHCA)
 detection from a wrist-worn photoplethysmography (PPG) and accelerometry device. A local alarm on the
