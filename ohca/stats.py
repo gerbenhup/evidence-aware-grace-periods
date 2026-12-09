@@ -62,32 +62,6 @@ def corrected_mean_ci(a, b, correction_factor: float, confidence: float = 0.95) 
     return mean, mean - margin, mean + margin, se
 
 
-def bayesian_correlated_ttest(a, b, correction_factor: float) -> Tuple[float, float]:
-    """Bayesian correlated t-test (Corani & Benavoli, 2015) with the same corrected variance.
-
-    The posterior of mu = E[a - b] is Student-t(df = n - 1, loc = mean(d), scale = SE).
-    Returns (P(mu < 0), P(mu > 0))."""
-    d = _diffs(a, b)
-    se = corrected_se(a, b, correction_factor)
-    df = len(d) - 1
-    mean = float(np.mean(d))
-    if se == 0.0:
-        return float(mean < 0), float(mean > 0)
-    return float(scipy.stats.t.cdf(-mean / se, df)), float(scipy.stats.t.sf(-mean / se, df))
-
-
-def paired_permutation_test(a, b, n_resamples: int = 100_000, alternative: str = 'two-sided', seed: int = 0) -> Tuple[float, float]:
-    """Sign-flip permutation test on the mean paired difference. It treats folds as
-    independent and is therefore anti-conservative under cross-validation; reported only as
-    an explicitly labelled, uncorrected sensitivity check."""
-    result = scipy.stats.permutation_test(
-        data=(np.asarray(a, dtype=float), np.asarray(b, dtype=float)),
-        statistic=lambda x, y, axis: np.mean(x - y, axis=axis),
-        permutation_type='samples', n_resamples=n_resamples, alternative=alternative, random_state=seed,
-    )
-    return float(result.statistic), float(result.pvalue)
-
-
 def holm_bonferroni(p_values, alpha: float = 0.05) -> np.ndarray:
     return statsmodels.stats.multitest.multipletests(np.asarray(p_values, dtype=float), alpha, method='holm')[1]
 

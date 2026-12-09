@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional
 
 import numpy as np
-import pandas as pd
 import pymoo.core.callback
 import pymoo.core.problem
 import pymoo.core.termination
@@ -27,7 +26,9 @@ class PolicyProblem(pymoo.core.problem.Problem):
     """Vectorised problem: a whole population is evaluated in one parallel kernel call.
 
     Objectives are returned sign-flipped to minimisation. Inequality constraints keep every
-    objective between `clinical_ideal` and `clinical_nadir`."""
+    objective between `clinical_ideal` and `clinical_nadir`, and require at least one EMS
+    detection (otherwise the EMS-alert time is undefined; it is then set to the nadir only to
+    keep F finite, and the solution is infeasible)."""
 
     def __init__(self, config: Config, evaluator: Evaluator) -> None:
         self.evaluator = evaluator
@@ -39,20 +40,23 @@ class PolicyProblem(pymoo.core.problem.Problem):
         self.ideal_min = np.array([config.objectives.clinical_ideal[n] for n in names]) * self.signs
         self.nadir_min = np.array([config.objectives.clinical_nadir[n] for n in names]) * self.signs
         super().__init__(
-            n_var=len(bounds), n_obj=len(names), n_ieq_constr=2 * len(names),
+            n_var=len(bounds), n_obj=len(names), n_ieq_constr=2 * len(names) + 1,
             xl=np.array([b[0] for b in bounds.values()], dtype=float),
             xu=np.array([b[1] for b in bounds.values()], dtype=float),
         )
 
     def _evaluate(self, X, out, *args, **kwargs):
-        F = self.evaluator.evaluate(X) * self.signs
+        S = self.evaluator.stats(X)
+        F = self.evaluator.objectives_from_stats(S) * self.signs
+        rt = OBJECTIVES.index('EMS_response_time')
+        F[:, rt] = np.where(np.isfinite(F[:, rt]), F[:, rt], self.nadir_min[rt])
         out['F'] = F
-        out['G'] = np.hstack([self.ideal_min - F, F - self.nadir_min])
+        out['G'] = np.hstack([self.ideal_min - F, F - self.nadir_min, (1.0 - S[:, 8])[:, None]])
 
 
 class DeltaHypervolumeTermination(pymoo.core.termination.Termination):
     """Stop when the hypervolume of the archive of all feasible points found so far has not
-    improved by at least `threshold` for more than `patience` generations.
+    improved by at least `threshold` for `patience` generations.
 
     The hypervolume is computed in the same normalised objective space as the analysis
     (log-FAR, clinical ideal/nadir), so "converged" means converged on what is compared.
@@ -90,7 +94,7 @@ class DeltaHypervolumeTermination(pymoo.core.termination.Termination):
         if algorithm.evaluator.n_eval >= self.max_evals:
             self.reason = 'max_evals'
             return 1.0
-        if algorithm.n_gen - self.last_improvement_gen > self.patience:
+        if algorithm.n_gen - self.last_improvement_gen >= self.patience:
             self.reason = 'delta_hv'
             return 1.0
         return 0.0
@@ -171,11 +175,6 @@ class Pareto:
     pareto_front: List[Dict[str, float]]
 
 
-def _rt_informative(front_rows: np.ndarray, rt_nadir: float) -> np.ndarray:
-    """Drop degenerate solutions without any EMS true positive (response time at nadir)."""
-    return front_rows[:, OBJECTIVES.index('EMS_response_time')] < rt_nadir
-
-
 def pareto_from_history(config: Config, result: OptimizationResult) -> Pareto:
     """Non-dominated set of all feasible solutions evaluated during the optimisation."""
     tol = config.optimization.pareto_tol
@@ -184,9 +183,7 @@ def pareto_from_history(config: Config, result: OptimizationResult) -> Pareto:
     CV = np.vstack([g['CV'] for g in result.history]).ravel()
     signs = np.array([1.0 if config.objectives.minimization[n] else -1.0 for n in OBJECTIVES])
 
-    keep = CV == 0
-    F, X = F[keep], X[keep]
-    keep = _rt_informative(F * signs, config.objectives.clinical_nadir['EMS_response_time'])
+    keep = CV == 0          # feasible: inside the clinical box, at least one EMS detection
     F, X = F[keep], X[keep]
     if len(F) == 0:
         return Pareto([], [])
@@ -203,11 +200,9 @@ def pareto_from_history(config: Config, result: OptimizationResult) -> Pareto:
 
 def pareto_on_records(config: Config, evaluator: Evaluator, pareto_set: List[Dict[str, float]]) -> Pareto:
     """Re-evaluate a (validation) Pareto set on other records (the test set). The set is kept
-    as selected on validation data; only degenerate points without EMS true positive are
-    removed, with the same rule as for the validation front."""
+    exactly as selected on validation data, in the same order. A solution without an EMS
+    detection on the test records has an undefined EMS-alert time (NaN); the analysis counts
+    such points and treats them as outside the clinical box (metrics.in_box)."""
     if not pareto_set:
         return Pareto([], [])
-    fronts = evaluator.evaluate_dicts(pareto_set)
-    rows = np.array([[ov[n] for n in OBJECTIVES] for ov in fronts])
-    keep = _rt_informative(rows, config.objectives.clinical_nadir['EMS_response_time'])
-    return Pareto([dv for dv, k in zip(pareto_set, keep) if k], [ov for ov, k in zip(fronts, keep) if k])
+    return Pareto(list(pareto_set), evaluator.evaluate_dicts(pareto_set))

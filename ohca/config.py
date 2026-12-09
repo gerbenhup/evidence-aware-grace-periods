@@ -32,6 +32,7 @@ def _build(cls, values: dict):
 @dataclass(frozen=True)
 class Paths:
     data_file: str
+    raw_dir: str
     participants_file: str
     user_response_file: str
     output_dir: str
@@ -45,6 +46,24 @@ class Paths:
 @dataclass(frozen=True)
 class Seed:
     base_seed: int
+
+
+@dataclass(frozen=True)
+class Segmentation:
+    """Rules that build dataset.h5 from the raw BECA-S1 data (see segmentation.py)."""
+    timezone: str
+    post_event_s: float
+    min_event_s: float
+    min_lead_in_s: float
+    anchor_match_s: float
+    anchor_exclude_s: float
+    min_record_s: float
+    min_anchored: float
+
+    def spec(self):
+        from .segmentation import Spec
+        return Spec(self.post_event_s, self.min_event_s, self.min_lead_in_s, self.anchor_match_s,
+                    self.anchor_exclude_s, self.min_record_s)
 
 
 @dataclass(frozen=True)
@@ -85,6 +104,7 @@ class Model:
     T: float
     D: float
     delta_t: float
+    extension: str     # model of the synthetic LLR after a short occlusion (detection.EXTENSIONS)
 
 
 @dataclass(frozen=True)
@@ -135,10 +155,10 @@ class Runtime:
 
 # Config sections and input files each stage depends on, upstream stages included.
 _STAGE_SECTIONS = {
-    'records':   ['data'],
-    'detector':  ['data', 'seed', 'cv', 'detector'],
-    'detection': ['data', 'seed', 'cv', 'detector', 'model', 'window_end'],
-    'optimize':  ['data', 'seed', 'cv', 'detector', 'model', 'simulation', 'objectives', 'optimization'],
+    'records':   ['segmentation', 'data'],
+    'detector':  ['segmentation', 'data', 'seed', 'cv', 'detector'],
+    'detection': ['segmentation', 'data', 'seed', 'cv', 'detector', 'model', 'window_end'],
+    'optimize':  ['segmentation', 'data', 'seed', 'cv', 'detector', 'model', 'simulation', 'objectives', 'optimization'],
 }
 _STAGE_FILES = {
     'records':   ['data_file', 'participants_file'],
@@ -147,7 +167,7 @@ _STAGE_FILES = {
     'optimize':  ['data_file', 'participants_file', 'user_response_file'],
 }
 _SECTIONS = {
-    'paths': Paths, 'seed': Seed, 'data': Data, 'cv': CV, 'detector': DetectorConfig, 'model': Model,
+    'paths': Paths, 'seed': Seed, 'segmentation': Segmentation, 'data': Data, 'cv': CV, 'detector': DetectorConfig, 'model': Model,
     'simulation': Simulation, 'objectives': Objectives, 'optimization': Optimization, 'analysis': Analysis,
     'runtime': Runtime,
 }
@@ -157,6 +177,7 @@ _SECTIONS = {
 class Config:
     paths: Paths
     seed: Seed
+    segmentation: Segmentation
     data: Data
     cv: CV
     detector: DetectorConfig
@@ -185,8 +206,9 @@ class Config:
         return self.simulation.alarm_margin[1] / self.model.delta_t
 
     @property
-    def prevalence(self) -> float:
-        return self.model.lambda_ * self.model.D / self.model.T
+    def stationary_odds(self) -> float:
+        """O* = pi / r: the prior odds of an arrest at the first step of every record."""
+        return self.onset_probability * self.model.D
 
     @property
     def onset_probability(self) -> float:

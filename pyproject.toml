@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ohca"
+version = "2.0.0"
+description = "Evidence-aware grace periods for smartwatch-based out-of-hospital cardiac arrest detection"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9,<3.10"
+authors = [{ name = "Roelof G. Hup" }]
+dependencies = [
+    "numpy==1.26.4",
+    "scipy==1.13.1",
+    "pandas==2.3.1",
+    "h5py==3.14.0",
+    "numba==0.60.0",
+    "matplotlib==3.9.4",
+    "tensorflow==2.10.0",
+    "pymoo==0.6.1.5",
+    "hvwfg==1.0.2",
+    "statsmodels==0.14.6",
+    "joblib==1.5.3",
+    "openpyxl==3.1.5",
+    "tqdm==4.67.1",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.scripts]
+ohca = "ohca.__main__:main"
+
+[tool.setuptools]
+packages = ["ohca"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["slow: end-to-end run of the whole pipeline on a synthetic database (minutes; run with -m slow)"]
+addopts = "-m 'not slow'"
+
+[tool.ruff]
+line-length = 180
+target-version = "py39"

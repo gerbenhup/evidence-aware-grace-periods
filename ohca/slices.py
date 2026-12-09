@@ -1,18 +1,17 @@
 """Tier 3: where in the objective space EAGP and FDGP differ, slice by slice.
 
-Each analysis takes, per fold, the best value of one objective that the test-front solutions
-reach at every value of a second objective (with the left-out objective fixed at clinical
-levels), and compares the policies with a two-sided simultaneous 95% band over that axis
-(band.py; corrected repeated k-fold variance, one family per panel). Above 0 / green: EAGP
-significantly better; purple: FDGP significantly better.
+Each analysis chooses, per fold and grid point, the operating point on the VALIDATION Pareto
+front that meets the constraints with the best value of the objective of interest, and reports
+that solution's TEST objectives (the test front is the validation set re-evaluated on test data,
+in the same order). The chosen solution is kept even if it violates a constraint on test data;
+selection never looks at test data. The policies are compared with a two-sided simultaneous 95%
+band over the grid (band.py; corrected repeated k-fold variance, one family per panel). Above
+0 / orange shading: EAGP significantly better; blue shading: FDGP significantly better.
 
   EMSA-FAR vs AA-time   lowest EMSA-FAR at a given AA-time, at EMSA-Se >= 60/80/95%.
-                        Statistic log10(FAR_FDGP + 0.001) - log10(FAR_EAGP + 0.001) [alarms/day],
+                        Statistic log10(FAR_FDGP + o) - log10(FAR_EAGP + o) [alarms/day], o =
+                        objectives.far_floor_per_day (0.001/day),
                         shown as the FAR ratio EAGP / FDGP.
-                        Also swept over EMSA-Se >= 50-90% (steps of 2.5%): the longest AA-time
-                        with EAGP significantly better, and the mean FAR ratio over those AA-times.
-  AUC vs AA-time        area under EMSA-Se vs EMSA-FAR (clinical FAR range) using only the
-                        solutions within each AA-time; difference EAGP - FDGP.
   EMSA-Se vs EMSA-FAR   highest EMSA-Se at a given EMSA-FAR, at AA-time <= 20 s, <= 30 s and <=
                         the clinical limit (90 s, the end of the detection window).
                         Difference EAGP - FDGP [percentage points].
@@ -21,13 +20,17 @@ significantly better; purple: FDGP significantly better.
   LA-Se vs LA-FAR       highest LA-Se at a given LA-FAR, other objectives free.
                         Difference EAGP - FDGP [percentage points].
 
-Where no test-front solution of a fold meets the limits, the point is missing for that fold
-(never imputed). A point is tested where both policies reach it in >= min_feasible_fraction
+Where no validation solution of a fold meets the limits (or the chosen solution has no EMS
+detection on test data, so no test EMS-alert time), the point is missing for that fold (never
+imputed). A point is tested where both policies reach it in >= min_feasible_fraction
 of the folds and in >= 3 folds together; a panel without testable points is reported as not
 testable and not drawn. Outputs per analysis: <stem>.{png,pdf,txt,xlsx}.
 """
 from __future__ import annotations
 
+import hashlib
+import pickle
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import List, Optional, Sequence
 
@@ -37,21 +40,73 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from . import band, plots, rng
+from . import band, cache, plots, rng
 from .cv import FoldId
 from .pipeline import POLICIES, Pipeline
 
 # Minimum EMSA sensitivity per panel of the EMSA-FAR vs AA-time slice
 SCENARIOS = {'EMSA-Se ≥ 60%': 0.60, 'EMSA-Se ≥ 80%': 0.80, 'EMSA-Se ≥ 95%': 0.95}
-LOG_OFFSET = 1e-3                   # offset of the log-FAR statistic [alarms/day], so that a FAR of 0 stays finite
 FAR_GRID = np.concatenate([[0.0], np.logspace(-3, 1, 81)])   # alarms/day; 20 points per decade
 SE_GRID = np.arange(50.0, 100.5, 1.0)                        # %
-EAGP_BETTER_COLOR = 'tab:green'
-FDGP_BETTER_COLOR = 'tab:purple'
-LEGEND_FONTSIZE = 8
+FDGP_BETTER_COLOR, EAGP_BETTER_COLOR = plots.COLORS   # shading in the policy's own line colour (blue FDGP, orange EAGP)
+LEGEND_FONTSIZE = 6.5
 # Lower y-limit of the difference row, so that the legends do not cover the band
 LEGEND_ROOM = {'tier3_aa_time_vs_emsa_se': -4.0, 'tier3_la_se_vs_la_far': -3.5}
-SIDE_BY_SIDE = {'tier3_la_se_vs_la_far'}   # single-panel figures laid out in one row
+SIDE_BY_SIDE = set()   # single-panel figures laid out in one row (none: single-panel figures are stacked, one column wide)
+
+
+def _offset(pipeline: Pipeline) -> float:
+    """Offset of the log-FAR statistic [alarms/day] (objectives.far_floor_per_day), so that a FAR of 0 stays finite."""
+    return pipeline.config.objectives.far_floor_per_day
+
+
+def paired_fronts(pipeline: Pipeline, fold: FoldId, policy: str):
+    """(validation front, test front) of one fold, index-paired: row i of both is the same solution."""
+    val, test = pipeline.pareto(fold, 'val', policy), pipeline.pareto(fold, 'test', policy)
+    if val.pareto_set != test.pareto_set:
+        raise RuntimeError(f'{fold.name} {policy}: the test front is not the validation set in the same order')
+    return val.pareto_front, test.pareto_front
+
+
+def _running_best(key: np.ndarray, value: np.ndarray, maximize: bool) -> np.ndarray:
+    """Sort by key (ascending, stable); per position the index (into the original arrays) of the best
+    value so far. Ties keep the earlier solution (strict improvement)."""
+    order = np.argsort(key, kind='stable')
+    best = np.empty(len(order), dtype=np.int64)
+    cur, cur_i = None, -1
+    for pos, i in enumerate(order):
+        v = value[i]
+        if cur is None or (v > cur if maximize else v < cur):
+            cur, cur_i = v, i
+        best[pos] = cur_i
+    return order, best
+
+
+def _choose(key: np.ndarray, value: np.ndarray, grid: np.ndarray, maximize: bool) -> np.ndarray:
+    """Per grid point g: index of the solution with the best value among those with key <= g (-1: none)."""
+    out = np.full(len(grid), -1, dtype=np.int64)
+    if len(key) == 0:
+        return out
+    order, best = _running_best(key, value, maximize)
+    pos = np.searchsorted(key[order], grid, side='right') - 1
+    out[pos >= 0] = best[pos[pos >= 0]]
+    return out
+
+
+def _map(idx: np.ndarray, chosen: np.ndarray) -> np.ndarray:
+    """Indices into a subset (idx) -> indices into the whole front; -1 stays -1."""
+    out = np.full(len(chosen), -1, dtype=np.int64)
+    ok = chosen >= 0
+    out[ok] = idx[chosen[ok]]
+    return out
+
+
+def _report(test_values: np.ndarray, chosen: np.ndarray) -> np.ndarray:
+    """Test value of the chosen solution per grid point (NaN where none was chosen)."""
+    out = np.full(len(chosen), np.nan)
+    ok = chosen >= 0
+    out[ok] = test_values[chosen[ok]]
+    return out
 
 
 def _context(pipeline: Pipeline):
@@ -89,8 +144,51 @@ def _median_iqr(ax, grid: np.ndarray, A: np.ndarray, B: np.ndarray, shown: np.nd
     ax.legend(loc=loc, fontsize=LEGEND_FONTSIZE)
 
 
+LEGEND_LOCS = ('upper left', 'upper right', 'lower left', 'lower right', 'center left', 'center right', 'upper center', 'lower center')
+
+
+def _covered(ax, legend) -> int:
+    """Number of points on the data lines under the legend (display space, about one point per pixel).
+    Data and reference lines count; bands and significance shading do not."""
+    box = legend.get_window_extent().padded(2)
+    inside = lambda xy: int(((xy[:, 0] >= box.x0) & (xy[:, 0] <= box.x1) & (xy[:, 1] >= box.y0) & (xy[:, 1] <= box.y1)).sum())
+    n = 0
+    for line in ax.lines:
+        if not line.get_visible():
+            continue
+        xy = line.get_transform().transform(np.column_stack([line.get_xdata(), line.get_ydata()]).astype(float))
+        n += inside(xy[np.isfinite(xy).all(1)])
+        for p, q in zip(xy[:-1], xy[1:]):
+            if np.isfinite(p).all() and np.isfinite(q).all():
+                n += inside(p + np.linspace(0, 1, max(2, int(np.hypot(*(q - p)))))[:, None] * (q - p))
+    return n
+
+
+def _place_legends(fig) -> None:
+    """Keep each legend's preferred location unless it covers a data line; then use the first location that covers
+    none (or the fewest points). Covering confidence bands or shading is allowed."""
+    fig.canvas.draw()
+    for ax in fig.axes:
+        legend = ax.get_legend()
+        if legend is None or _covered(ax, legend) == 0:
+            continue
+        best = None
+        for loc in LEGEND_LOCS:
+            legend.set_loc(loc)
+            fig.canvas.draw()
+            n = _covered(ax, legend)
+            if best is None or n < best[0]:
+                best = (n, loc)
+            if n == 0:
+                break
+        legend.set_loc(best[1])
+        if best[0]:
+            print(f'legend still covers {best[0]} line points: {ax.get_title()}')
+
+
 def _write(output_dir: Path, stem: str, fig, lines: List[str], rows: List[dict]) -> str:
     fig.tight_layout()
+    _place_legends(fig)
     plots.save_figure(fig, output_dir / stem)
     plt.close(fig)
     report = '\n'.join(lines)
@@ -114,6 +212,11 @@ def _inference(analysis: str, panel: str, statistic: str, grid: np.ndarray, unit
     log10(FAR_FDGP + o) - log10(FAR_EAGP + o); also given as the FAR ratio EAGP / FDGP."""
     a, b = POLICIES
     tested, ok = res['tested'], res['ok']
+    if not tested.any():
+        row = {'analysis': analysis, 'panel': panel, 'statistic': statistic, 'note': 'not testable (too few folds)'}
+        lines = ['  not testable (too few folds)']
+        row['report'] = lines
+        return lines, row
     absT = np.where(ok, np.abs(res['T']), -np.inf)
     j = int(np.argmax(absT))
     row = {'analysis': analysis, 'panel': panel, 'statistic': statistic, 'points_tested': int(tested.sum()), 'grid_points': len(grid),
@@ -145,34 +248,64 @@ def _inference(analysis: str, panel: str, statistic: str, grid: np.ndarray, unit
 # EMSA-FAR vs AA-time
 # ---------------------------------------------------------------------------
 
-def attainment_curve(front, threshold: float, times) -> np.ndarray:
-    """Lowest EMSA-FAR [alarms/day] among solutions with EMSA-Se >= threshold and AA-time <= t,
-    for every t in times (NaN where no solution qualifies)."""
+def attainment_curve(val, test, threshold: float, times) -> np.ndarray:
+    """Per t in times: the validation solution with the lowest EMSA-FAR among those with EMSA-Se >=
+    threshold and AA-time <= t (validation values); returns its test EMSA-FAR [alarms/day] (NaN where
+    no validation solution qualifies)."""
     times = np.asarray(times, dtype=float)
-    g = np.full(len(times), np.nan)
-    rows = [ov for ov in front if ov['EMSA_sensitivity'] >= threshold]
-    if not rows:
-        return g
-    x = np.array([ov['EMS_response_time'] for ov in rows])
-    y = np.array([ov['EMSA_false_alarm_rate'] for ov in rows]) * 86400
-    order = np.argsort(x)
-    best = np.minimum.accumulate(y[order])
-    idx = np.searchsorted(x[order], times, side='right') - 1
-    g[idx >= 0] = best[idx[idx >= 0]]
-    return g
+    se, far, aa = _objectives(val)
+    idx = np.flatnonzero(se >= threshold * 100.0)
+    chosen = _choose(aa[idx], far[idx], times, maximize=False)
+    chosen = _map(idx, chosen)
+    return _report(_objectives(test)[1], chosen)
+
+
+# ---- disk memo of the expensive computations (attainment curves, simultaneous bands), so that a figure-only change
+# reruns in minutes. Valid while the optimize-stage hash (fronts) is unchanged; the key holds every input.
+MEMO_VERSION = 1
+_memo_dir: Optional[Path] = None
+_memo_hash = ''
+
+
+def set_memo(config, variant: Optional[str] = None) -> None:
+    """Memoise in <output_dir>/analysis_cache (main analysis) or a subfolder per robustness variant."""
+    global _memo_dir, _memo_hash
+    _memo_dir = config.paths.resolve('output_dir') / 'analysis_cache' / (variant or '')
+    _memo_hash = f'{config.stage_hash("optimize")}-memo{MEMO_VERSION}'
+
+
+def _memo(name: str, key, compute):
+    if _memo_dir is None:
+        return compute()
+    path = _memo_dir / f'{name}-{hashlib.sha1(pickle.dumps(key, protocol=4)).hexdigest()[:20]}.pkl'
+    if cache.is_valid(path, _memo_hash):
+        return cache.load_pickle(path, _memo_hash)
+    value = compute()
+    cache.save_pickle(path, value, _memo_hash)
+    return value
+
+
+def _band(d, avail, testable, rho, gen, level=0.95, **kw):
+    """band.simultaneous_band, memoised (key: all inputs, including the generator state)."""
+    key = (np.asarray(d), np.asarray(avail), np.asarray(testable), float(rho), gen.bit_generator.state, level, sorted(kw.items()))
+    return _memo('band', key, lambda: band.simultaneous_band(d, avail, testable, rho, gen, level, **kw))
 
 
 def curves(pipeline: Pipeline, folds: Sequence[FoldId], threshold: float, times: np.ndarray):
-    """Per fold (rows) and time (columns) the attainment curves of FDGP and EAGP."""
-    return tuple(np.array([attainment_curve(pipeline.pareto(f, 'test', p).pareto_front, threshold, times) for f in folds])
-                 for p in POLICIES)
+    """Per fold (rows) and time (columns) the attainment curves of FDGP and EAGP (memoised)."""
+    key = ([f'{f.r}:{f.k}' for f in folds], float(threshold), np.asarray(times, dtype=float))
+    return _memo('curves', key, lambda: _curves(pipeline, folds, threshold, times))
 
 
-def log_difference(gA: np.ndarray, gB: np.ndarray) -> np.ndarray:
+def _curves(pipeline: Pipeline, folds: Sequence[FoldId], threshold: float, times: np.ndarray):
+    return tuple(np.array([attainment_curve(*paired_fronts(pipeline, f, p), threshold, times) for f in folds]) for p in POLICIES)
+
+
+def log_difference(gA: np.ndarray, gB: np.ndarray, offset: float) -> np.ndarray:
     """log10(FAR_FDGP + offset) - log10(FAR_EAGP + offset): positive where EAGP is better; NaN
     where a policy is infeasible."""
     with np.errstate(all='ignore'):
-        d = np.log10(gA + LOG_OFFSET) - np.log10(gB + LOG_OFFSET)
+        d = np.log10(gA + offset) - np.log10(gB + offset)
     return np.where(np.isfinite(gA) & np.isfinite(gB), d, np.nan)
 
 
@@ -180,10 +313,11 @@ def far_vs_aa_time(pipeline: Pipeline, folds: Sequence[FoldId], output_dir: Path
     """Lowest EMSA-FAR at a given AA-time, one column per EMSA-Se level (tier3_emsa_far_vs_aa_time.*).
 
     Top row: attainment curves of both policies (median, IQR). Bottom row: the band for the FAR
-    ratio EAGP / FDGP (geometric mean over folds, with the 0.001/day offset of the statistic);
+    ratio EAGP / FDGP (geometric mean over folds, with the offset of the statistic);
     1 is parity, below 1 EAGP lower."""
     a, b = POLICIES
     config, alpha, min_frac, rho = _context(pipeline)
+    LOG_OFFSET = _offset(pipeline)
     t_grid = np.linspace(config.simulation.alarm_margin[0], config.simulation.alarm_margin[1], config.analysis.attainment_grid_points)
     step = config.analysis.band_step_s
     band_grid = np.arange(config.analysis.band_range_s[0], config.analysis.band_range_s[1] + step / 2, step)
@@ -202,9 +336,9 @@ def far_vs_aa_time(pipeline: Pipeline, folds: Sequence[FoldId], output_dir: Path
         gA, gB = curves(pipeline, folds, threshold, band_grid)
         both, testable = _testable(gA, gB, min_frac)
         data[scenario] = (threshold, gA, gB, both, testable)
-    plotted = [s for s, d in data.items() if d[4].any()]
+    plotted = list(data)   # every EMSA-Se level gets a panel; a level that is not testable is marked as such
 
-    fig, axs = plt.subplots(2, len(plotted), sharex=True, sharey='row', squeeze=False, figsize=(4.5 * len(plotted), 5.0))
+    fig, axs = plt.subplots(2, len(plotted), sharex=True, sharey='row', squeeze=False, figsize=(plots.FULL_WIDTH, 4.0))
     rows = []
     edges = np.append(band_grid - step / 2, band_grid[-1] + step / 2)
     for scenario, (threshold, gA, gB, both, testable) in data.items():
@@ -213,6 +347,10 @@ def far_vs_aa_time(pipeline: Pipeline, folds: Sequence[FoldId], output_dir: Path
             lines += ['  not testable (too few folds feasible for both policies); not drawn in the figure', '']
             if summary is not None:
                 summary.append({'analysis': 'EMSA-FAR vs AA-time', 'panel': scenario, 'note': 'not testable (too few folds feasible for both policies)'})
+            col = plotted.index(scenario)
+            axs[0, col].set_title(scenario)
+            for ax in axs[:, col]:
+                ax.text(0.5, 0.5, 'Not attainable', transform=ax.transAxes, ha='center', va='center', color='0.35')
             continue
         col = plotted.index(scenario)
         top, bottom = axs[0, col], axs[1, col]
@@ -220,10 +358,10 @@ def far_vs_aa_time(pipeline: Pipeline, folds: Sequence[FoldId], output_dir: Path
         feasA, feasB = np.isfinite(gA_plot), np.isfinite(gB_plot)
         shown = np.where((np.minimum(feasA.mean(0), feasB.mean(0)) >= min_frac) & ((feasA & feasB).sum(0) >= 2), 1.0, np.nan)
         _median_iqr(top, t_grid, gA_plot, gB_plot, shown, 'upper right')
-        top.set_yscale('symlog', linthresh=1e-3, linscale=0.5)
+        top.set_yscale('symlog', linthresh=LOG_OFFSET, linscale=0.5)
         top.set(title=scenario, ylim=(-2e-4, 12))
 
-        res = band.simultaneous_band(np.where(both, log_difference(gA, gB), 0.0), both, testable, rho,
+        res = _band(np.where(both, log_difference(gA, gB, LOG_OFFSET), 0.0), both, testable, rho,
                                      rng.generator(config.seed.base_seed, 'band', int(round(threshold * 100))), 1 - alpha)
         tested = res['tested']
         eagp, fdgp = tested & (res['lower'] > 0), tested & (res['upper'] < 0)
@@ -235,8 +373,8 @@ def far_vs_aa_time(pipeline: Pipeline, folds: Sequence[FoldId], output_dir: Path
         bottom.plot(band_grid[tested], ratio['mean'][tested], color='k', linewidth=1.2)
         bottom.set_ylim(0, 2)
         bottom.grid()
-        # Bottom-left panel: the mean ratio runs through the lower right, the space above the band is free
-        _band_legend(bottom, 'upper left' if col == 0 else 'lower right', 'mean ratio')
+        # The space above the band is free in every panel
+        _band_legend(bottom, 'upper left', 'mean ratio')
         lines += [f'  {tested.sum()} grid points over {band_grid[tested][0]:g}–{band_grid[tested][-1]:g} s, {band.span(res["n"][tested])} folds per point, '
                   f'critical value c = {res["c"]:.3f}',
                   f'  {b} significantly better at: {band.intervals(band_grid, eagp, none="no AA-time")}',
@@ -262,274 +400,6 @@ def far_vs_aa_time(pipeline: Pipeline, folds: Sequence[FoldId], output_dir: Path
     return _write(output_dir, stem, fig, lines, rows)
 
 
-SE_CONSTRAINTS = np.round(np.arange(0.50, 0.9001, 0.025), 4)   # EMSA-Se levels of the constraint sweep (rounded: exact levels matter)
-SE_COMPARISONS = ((0.80, 0.60), (0.85, 0.60))                    # (higher, reference) EMSA-Se levels of the ratio comparison
-SAME_FOLDS_KEY = 5000                                             # seed-key offsets of the same-folds sweep and the comparison
-COMPARISON_KEY = 9000
-SAME_FOLDS_COLOR = 'tab:red'
-
-
-def _band_key(threshold: float) -> int:
-    """Seed key of the band at an EMSA-Se level: the percentage for whole percentages (the keys of
-    the main figure, so its levels reproduce exactly), otherwise per mille."""
-    pct = threshold * 100
-    return int(round(pct)) if abs(pct - round(pct)) < 1e-9 else int(round(threshold * 1000))
-
-
-def _sweep(pipeline: Pipeline, folds: Sequence[FoldId], band_grid: np.ndarray, key_offset: int):
-    """The band of far_vs_aa_time at every level of SE_CONSTRAINTS: (table rows, report lines)."""
-    a, b = POLICIES
-    config, alpha, min_frac, rho = _context(pipeline)
-    rows, lines = [], []
-    for threshold in SE_CONSTRAINTS:
-        gA, gB = curves(pipeline, folds, threshold, band_grid)
-        both, testable = _testable(gA, gB, min_frac)
-        reach = int(both[:, -1].sum())   # folds in which both policies reach the level at all (curves are monotone in t)
-        row = {'emsa_se_min_pct': threshold * 100, 'folds_reaching_level': reach}
-        if not testable.any():
-            lines.append(f'{threshold:.1%} | {reach} | not testable')
-            rows.append({**row, 'note': 'not testable'})
-            continue
-        key = _band_key(threshold) if key_offset == 0 else key_offset + int(round(threshold * 1000))
-        res = band.simultaneous_band(np.where(both, log_difference(gA, gB), 0.0), both, testable, rho,
-                                     rng.generator(config.seed.base_seed, 'band', key), 1 - alpha)
-        tested = res['tested']
-        eagp, fdgp = tested & (res['lower'] > 0), tested & (res['upper'] < 0)
-        absT = np.where(res['ok'], np.abs(res['T']), -np.inf)
-        j = int(np.argmax(absT))
-        row.update({'tested_from_s': band_grid[tested][0], 'tested_to_s': band_grid[tested][-1], 'folds_per_point': band.span(res['n'][tested]),
-                    'critical_value': res['c'], 'max_abs_t': absT[j], 'global_p_adjusted': res['p_adj'][j],
-                    f'{b}_significantly_better_at': band.intervals(band_grid, eagp, none='no AA-time'),
-                    f'{a}_significantly_better_at': band.intervals(band_grid, fdgp, none='no AA-time')})
-        text = (f'{threshold:.1%} | {reach} | {band_grid[tested][0]:g}–{band_grid[tested][-1]:g} s | {band.span(res["n"][tested])} | {res["c"]:.2f} | '
-                f'{_p_text(res["p_adj"][j])} | {row[f"{b}_significantly_better_at"]} | ')
-        if eagp.any():
-            m = res['mean'][eagp]
-            row.update({'upper_bound_s': band_grid[eagp][-1], 'folds_at_upper_bound': int(res['n'][eagp][-1]), 'mean_ratio': 10.0 ** -m.mean(),
-                        'ratio_ci_lowest': 10.0 ** -res['upper'][eagp].max(), 'ratio_ci_highest': 10.0 ** -res['lower'][eagp].min(),
-                        'pointwise_mean_ratio_min': 10.0 ** -m.max(), 'pointwise_mean_ratio_max': 10.0 ** -m.min()})
-            text += f'{row["upper_bound_s"]:g} s ({row["folds_at_upper_bound"]} folds) | {row["mean_ratio"]:.2f} [{row["ratio_ci_lowest"]:.2f}, {row["ratio_ci_highest"]:.2f}]'
-        else:
-            text += '— | —'
-        lines.append(text + f' | {row[f"{a}_significantly_better_at"]}')
-        rows.append(row)
-    return rows, lines
-
-
-def far_vs_aa_time_by_se(pipeline: Pipeline, folds: Sequence[FoldId], output_dir: Path, header: List[str]) -> str:
-    """How EAGP's EMSA-FAR advantage depends on the EMSA-Se constraint (tier3_emsa_far_vs_aa_time_by_se.*).
-
-    For every EMSA-Se level in SE_CONSTRAINTS the band of far_vs_aa_time (same statistic, grid, rule
-    and two-sided procedure; one family per level). Top: the upper AA-time bound of the range where
-    EAGP is significantly better. Bottom: the geometric mean FAR ratio EAGP / FDGP over that range,
-    shaded with the range of the pointwise mean ratio over those AA-times (the report and table also
-    give the range of the simultaneous 95% CI limits).
-
-    Fewer folds reach the higher levels, so a shorter range can reflect less power. Two checks: the
-    number of folds per level, and the same sweep on only the folds in which both policies reach the
-    highest testable level (same folds at every level; drawn in red)."""
-    a, b = POLICIES
-    config, alpha, min_frac, rho = _context(pipeline)
-    step = config.analysis.band_step_s
-    band_grid = np.arange(config.analysis.band_range_s[0], config.analysis.band_range_s[1] + step / 2, step)
-    stem = 'tier3_emsa_far_vs_aa_time_by_se'
-    columns = (f'EMSA-Se | folds reaching the level | tested AA-times | folds per point | c | global p | {b} significantly better at | '
-               f'upper bound (folds there) | mean ratio [CI range] | {a} significantly better at')
-    rows, sweep_lines = _sweep(pipeline, folds, band_grid, 0)
-
-    # Same folds at every level: those in which both policies reach the highest testable level
-    top_level = max(r['emsa_se_min_pct'] for r in rows if 'note' not in r) / 100
-    gA, gB = curves(pipeline, folds, top_level, band_grid[-1:])
-    same = [f for f, ok in zip(folds, np.isfinite(gA[:, 0]) & np.isfinite(gB[:, 0])) if ok]
-    same_rows, same_lines = _sweep(pipeline, same, band_grid, SAME_FOLDS_KEY)
-
-    lines = ['# Tier 3: EMSA-FAR vs AA-time, dependence on the EMSA-Se constraint'] + header[1:] + [
-        f'Per EMSA-Se level: the band of tier3_emsa_far_vs_aa_time (log10(EMSA-FAR_{a} + {LOG_OFFSET:g}) − log10(EMSA-FAR_{b} + {LOG_OFFSET:g}), '
-        f'two-sided simultaneous {1 - alpha:.0%} band over {band_grid[0]:g}–{band_grid[-1]:g} s in steps of {step:g} s, one family per level).',
-        f'Upper bound: the longest AA-time at which {b} is significantly better. Mean ratio: geometric mean FAR ratio {b}/{a} over the '
-        f'AA-times where {b} is significantly better (10^−mean of the mean differences there); CIs: lowest and highest simultaneous 95% '
-        f'CI limit in that range. Folds reaching the level: folds in which both policies reach the EMSA-Se level at some AA-time.',
-        'Descriptive across levels: fewer folds reach the higher levels, so a shorter range can reflect less power.', '',
-        f'## All {len(folds)} folds', columns] + sweep_lines + [
-        '', f'## Same folds at every level: the {len(same)} folds in which both policies reach EMSA-Se ≥ {top_level:.1%}', columns] + same_lines
-    table = pd.DataFrame(rows)
-    same_table = pd.DataFrame(same_rows)
-
-    fig, axs = plt.subplots(2, 1, sharex=True, squeeze=False, figsize=(4.5, 5.0))
-    top, bottom = axs[0, 0], axs[1, 0]
-    for t, color, style, label in ((table, 'k', 'o-', f'all folds ({len(folds)})'), (same_table, SAME_FOLDS_COLOR, 's--', f'same {len(same)} folds')):
-        x = t['emsa_se_min_pct'].to_numpy(float)
-        if 'upper_bound_s' in t:
-            top.plot(x, t['upper_bound_s'].to_numpy(float), style, color=color, markersize=4, label=label)
-        if 'mean_ratio' in t:
-            if t is table:
-                # Shaded: how much the pointwise mean ratio varies over those AA-times. Not the CI range: the significant
-                # range ends where the band reaches 1, so the upper CI limit there is ~1 by construction.
-                bottom.fill_between(x, t['pointwise_mean_ratio_min'].to_numpy(float), t['pointwise_mean_ratio_max'].to_numpy(float),
-                                    color='gray', alpha=0.35, lw=0, label='range over AA-time (all folds)')
-            bottom.plot(x, t['mean_ratio'].to_numpy(float), style, color=color, markersize=4, label=f'mean ratio, {label}')
-    top.set(ylabel='AA-time [s]', title=f'Longest AA-time with {b} significantly better')
-    top.set_ylim(bottom=0)
-    top.grid()
-    top.legend(loc='lower left', fontsize=LEGEND_FONTSIZE)
-    bottom.axhline(1, color='k', linewidth=0.8)
-    bottom.set(xlabel='EMSA-Se constraint [%, ≥]', ylabel=f'EMSA-FAR ratio {b} / {a}', ylim=(0, 1.2),
-               title=f'Over the AA-times with {b} significantly better')
-    bottom.grid()
-    bottom.legend(loc='upper left', fontsize=LEGEND_FONTSIZE)
-    out_rows = [{'folds': 'all', **r} for r in rows] + [{'folds': f'same {len(same)}', **r} for r in same_rows]
-    return _write(output_dir, stem, fig, lines, out_rows)
-
-
-def far_ratio_se_comparison(pipeline: Pipeline, folds: Sequence[FoldId], output_dir: Path, header: List[str]) -> str:
-    """Is EAGP's EMSA-FAR advantage smaller at a higher EMSA-Se constraint? (tier3_emsa_far_vs_aa_time_se_comparison.*)
-
-    Per fold and AA-time: the log FAR ratio statistic at the reference level minus that at the higher
-    level, d = d_ref − d_high (positive: the advantage is smaller at the higher level), over the folds
-    in which both policies reach both levels. Two-sided simultaneous band over AA-time as in
-    far_vs_aa_time, one family per comparison. Shown as the ratio of ratios
-    (FAR ratio EAGP/FDGP at the higher level) / (at the reference level) = 10^d; 1 = equal advantage."""
-    a, b = POLICIES
-    config, alpha, min_frac, rho = _context(pipeline)
-    step = config.analysis.band_step_s
-    band_grid = np.arange(config.analysis.band_range_s[0], config.analysis.band_range_s[1] + step / 2, step)
-    stem = 'tier3_emsa_far_vs_aa_time_se_comparison'
-    lines = ['# Tier 3: EAGP\'s EMSA-FAR advantage at a higher vs a reference EMSA-Se constraint'] + header[1:] + [
-        f'Statistic per fold and AA-time: d = d_ref − d_high, with d_level = log10(EMSA-FAR_{a} + {LOG_OFFSET:g}) − log10(EMSA-FAR_{b} + {LOG_OFFSET:g}) '
-        f'at that EMSA-Se constraint; positive = {b}\'s advantage smaller at the higher constraint. Folds where both policies reach both levels.',
-        f'Two-sided simultaneous {1 - alpha:.0%} band (single-step max |t|, corrected repeated k-fold variance) over {band_grid[0]:g}–{band_grid[-1]:g} s, '
-        'one family per comparison. Shown as the ratio of ratios 10^d (FAR ratio at the higher level / at the reference level); 1 = equal advantage.', '']
-    smaller, larger = 'tab:red', EAGP_BETTER_COLOR
-    fig, axs = plt.subplots(1, len(SE_COMPARISONS), sharey=True, squeeze=False, figsize=(4.5 * len(SE_COMPARISONS), 2.75))
-    rows = []
-    edges = np.append(band_grid - step / 2, band_grid[-1] + step / 2)
-    for col, (high, ref) in enumerate(SE_COMPARISONS):
-        d_ref = log_difference(*curves(pipeline, folds, ref, band_grid))
-        d_high = log_difference(*curves(pipeline, folds, high, band_grid))
-        avail = np.isfinite(d_ref) & np.isfinite(d_high)
-        testable = (avail.mean(0) >= min_frac) & (avail.sum(0) >= 3)
-        d = np.where(avail, d_ref - d_high, 0.0)
-        res = band.simultaneous_band(d, avail, testable, rho, rng.generator(config.seed.base_seed, 'band', COMPARISON_KEY + int(round(high * 1000))),
-                                     1 - alpha)
-        tested = res['tested']
-        sm, lg = tested & (res['lower'] > 0), tested & (res['upper'] < 0)
-        title = f'EMSA-Se ≥ {high:.0%} vs ≥ {ref:.0%}'
-        lines.append(f'## {title}')
-        ax = axs[0, col]
-        if tested.any():
-            inference, _ = _inference('ratio comparison', title, 'd_ref − d_high', band_grid, ' s', 'g', res, sm, lg, ratio=False)
-            lines += [f'  {tested.sum()} grid points over {band_grid[tested][0]:g}–{band_grid[tested][-1]:g} s, {band.span(res["n"][tested])} folds per point',
-                      f'  advantage significantly smaller at the higher level at: {band.intervals(band_grid, sm, none="no AA-time")}',
-                      f'  advantage significantly larger at the higher level at: {band.intervals(band_grid, lg, none="no AA-time")}']
-            lines += [ln.replace(f'{b} significantly better', 'smaller at higher level').replace(f'{a} significantly better', 'larger at higher level')
-                      for ln in inference]
-            r = {'mean': 10.0 ** res['mean'], 'low': 10.0 ** res['lower'], 'high': 10.0 ** res['upper']}
-            lines.append(f'  as ratio of ratios over the tested AA-times: mean {r["mean"][tested].min():.2f} to {r["mean"][tested].max():.2f}, '
-                         f'CIs within [{r["low"][tested].min():.2f}, {r["high"][tested].max():.2f}]')
-            for sig, color in ((sm, smaller), (lg, larger)):
-                for j in np.flatnonzero(sig):
-                    ax.axvspan(edges[j], edges[j + 1], color=color, alpha=0.3, lw=0)
-            ax.fill_between(band_grid, r['low'], r['high'], where=tested, color='gray', alpha=0.35, lw=0)
-            ax.plot(band_grid[tested], r['mean'][tested], color='k', linewidth=1.2)
-            for j, t in enumerate(band_grid):
-                rows.append({'comparison': title, 't_s': t, 'n_folds': int(res['n'][j]), 'tested': bool(tested[j]), 'mean_d': res['mean'][j],
-                             'se': res['se'][j], 't': res['T'][j], 'band_low': res['lower'][j], 'band_high': res['upper'][j],
-                             'critical_value': res['c'], 'p_adjusted': res['p_adj'][j], 'ratio_of_ratios_mean': r['mean'][j],
-                             'ratio_of_ratios_low': r['low'][j], 'ratio_of_ratios_high': r['high'][j],
-                             'advantage_smaller_at_higher_level': bool(sm[j]), 'advantage_larger_at_higher_level': bool(lg[j])})
-        else:
-            lines.append('  not testable')
-        lines.append('')
-        ax.axhline(1, color='k', linewidth=0.8)
-        ax.set(title=title, xlabel='AA-time [s]', ylim=(0, 3), xlim=(0, max(65.0, float(config.analysis.band_range_s[1]) + 2.0)))
-        ax.grid()
-        handles = [matplotlib.lines.Line2D([], [], color='k', linewidth=1.2), matplotlib.patches.Patch(color='gray', alpha=0.35),
-                   matplotlib.patches.Patch(color=smaller, alpha=0.3), matplotlib.patches.Patch(color=larger, alpha=0.3)]
-        ax.legend(handles, ['mean ratio of ratios', 'simultaneous band', f'{b} advantage significantly smaller', f'{b} advantage significantly larger'],
-                  loc='upper left', fontsize=LEGEND_FONTSIZE)
-    axs[0, 0].set_ylabel('FAR ratio, higher / reference')
-    return _write(output_dir, stem, fig, lines, rows)
-
-
-# ---------------------------------------------------------------------------
-# Area under EMSA-Se vs EMSA-FAR, as a function of the AA-time
-# ---------------------------------------------------------------------------
-
-def auc_curve(front, times: np.ndarray, far_floor: float, far_nadir_per_day: float) -> np.ndarray:
-    """For every AA-time t: the area under the highest EMSA-Se reachable at each EMSA-FAR level
-    among the solutions with AA-time <= t. FAR is on the axis of the indicator space,
-    log10(FAR/day + floor), from FAR = 0 (clinical ideal) to the clinical nadir, scaled to [0, 1];
-    the area is therefore the 2-D hypervolume in the (EMSA-Se, EMSA-FAR) plane (between 0 and 1)."""
-    lo, hi = np.log10(far_floor), np.log10(far_nadir_per_day + far_floor)
-    se = np.array([ov['EMSA_sensitivity'] for ov in front], dtype=float)
-    far = np.array([ov['EMSA_false_alarm_rate'] for ov in front], dtype=float) * 86400.0
-    aa = np.array([ov['EMS_response_time'] for ov in front], dtype=float)
-    x = np.clip((np.log10(far + far_floor) - lo) / (hi - lo), 0.0, 1.0)
-    order = np.argsort(x, kind='stable')
-    x, se, aa = x[order], se[order], aa[order]
-    width = np.diff(np.append(x, 1.0))
-    return np.array([np.sum(np.maximum.accumulate(np.where(aa <= t, se, 0.0)) * width) for t in np.asarray(times, dtype=float)])
-
-
-def auc_vs_aa_time(pipeline: Pipeline, folds: Sequence[FoldId], output_dir: Path, header: List[str], summary: Optional[list] = None) -> str:
-    """AUC of EMSA-Se vs EMSA-FAR at a given AA-time (tier3_emsa_auc_vs_aa_time.*). All folds are
-    available at every AA-time (an empty set has AUC 0), so no sensitivity threshold is needed."""
-    a, b = POLICIES
-    config, alpha, _, rho = _context(pipeline)
-    step = config.analysis.band_step_s
-    grid = np.arange(config.analysis.band_range_s[0], config.analysis.band_range_s[1] + step / 2, step)
-    floor = config.objectives.far_floor_per_day
-    nadir = config.objectives.clinical_nadir['EMSA_false_alarm_rate'] * 86400.0
-
-    A = np.array([auc_curve(pipeline.pareto(f, 'test', a).pareto_front, grid, floor, nadir) for f in folds])
-    B = np.array([auc_curve(pipeline.pareto(f, 'test', b).pareto_front, grid, floor, nadir) for f in folds])
-    d = B - A
-    avail = np.ones_like(d, dtype=bool)
-    res = band.simultaneous_band(d, avail, avail.any(0), rho, rng.generator(config.seed.base_seed, 'band', 100), 1 - alpha)
-    tested = res['tested']
-    eagp, fdgp = tested & (res['lower'] > 0), tested & (res['upper'] < 0)
-    with np.errstate(all='ignore'):
-        qa, qb = (np.percentile(x, [25, 50, 75], axis=0) for x in (A, B))
-
-    fig, axs = plt.subplots(2, 1, sharex=True, squeeze=False, figsize=(4.5, 5.0))
-    top, bottom = axs[0, 0], axs[1, 0]
-    _median_iqr(top, grid, A, B, np.ones(len(grid)), 'lower right')
-    top.set(title='Area under EMSA-Se vs EMSA-FAR', ylabel='AUC', ylim=(0, 1))
-    _shade(bottom, np.append(grid - step / 2, grid[-1] + step / 2), eagp, fdgp)
-    bottom.axhline(0, color='k', linewidth=0.8)
-    bottom.fill_between(grid, res['lower'], res['upper'], where=tested, color='gray', alpha=0.35, lw=0)
-    bottom.plot(grid[tested], res['mean'][tested], color='k', linewidth=1.2)
-    bottom.set(xlabel='AA-time [s]', ylabel=f'AUC difference {b} − {a}')
-    bottom.grid()
-    _band_legend(bottom, 'upper right', 'mean difference')
-    top.set_xlim(0, max(65.0, float(config.analysis.band_range_s[1]) + 2.0))
-
-    lines = ['# Tier 3: AUC of EMSA-Se vs EMSA-FAR at a given AA-time'] + header[1:] + [
-        f'AUC of the highest EMSA-Se reachable at each EMSA-FAR level among test-front solutions with AA-time ≤ t; FAR axis '
-        f'log10(FAR/day + {floor:g}) from 0 to {nadir:g}/day (clinical box), scaled to [0, 1].',
-        f'Paired difference {b} − {a} per fold; two-sided simultaneous {1 - alpha:.0%} band (single-step max |t|, corrected '
-        f'repeated k-fold variance) over {grid[0]:g}–{grid[-1]:g} s in steps of {step:g} s; all {len(folds)} folds at every AA-time.',
-        f'Critical value c = {res["c"]:.3f}',
-        f'{b} significantly better at: {band.intervals(grid, eagp, none="no AA-time")}',
-        f'{a} significantly better at: {band.intervals(grid, fdgp, none="no AA-time")}']
-    inference, row = _inference('AUC vs AA-time', 'AUC of EMSA-Se vs EMSA-FAR', f'AUC_{b} − AUC_{a}', grid, ' s', 'g', res, eagp, fdgp)
-    lines += inference + [
-        '', f'AA-time [s]: median AUC {a} / {b}, mean difference [simultaneous band], folds with {b} higher']
-    for t in (10, 12, 15, 20, 25, 30, 40, 50, 60, 90):
-        j = int(np.argmin(np.abs(grid - t)))
-        if abs(grid[j] - t) <= step:
-            lines.append(f'  {grid[j]:5.1f}: {qa[1][j]:.3f} / {qb[1][j]:.3f}, {res["mean"][j]:+.4f} [{res["lower"][j]:+.4f}, {res["upper"][j]:+.4f}], '
-                         f'{int((d[:, j] > 0).sum())}/{len(folds)}')
-    rows = [{'t_s': grid[j], f'auc_{a}_median': qa[1][j], f'auc_{a}_q25': qa[0][j], f'auc_{a}_q75': qa[2][j],
-             f'auc_{b}_median': qb[1][j], f'auc_{b}_q25': qb[0][j], f'auc_{b}_q75': qb[2][j], 'n_folds': int(res['n'][j]),
-             'mean_difference': res['mean'][j], 'se': res['se'][j], 't': res['T'][j], 'band_low': res['lower'][j],
-             'band_high': res['upper'][j], 'critical_value': res['c'], 'p_adjusted': res['p_adj'][j],
-             f'{b}_significantly_better': bool(eagp[j]), f'{a}_significantly_better': bool(fdgp[j])} for j in range(len(grid))]
-    if summary is not None:
-        summary.append(row)
-    return _write(output_dir, 'tier3_emsa_auc_vs_aa_time', fig, lines, rows)
-
-
 # ---------------------------------------------------------------------------
 # EMSA-Se vs EMSA-FAR, AA-time vs EMSA-Se, LA-Se vs LA-FAR
 # ---------------------------------------------------------------------------
@@ -542,43 +412,34 @@ def _objectives(front):
     return se, far, aa
 
 
-def detection_at_far(front, grid: np.ndarray, aa_limit: Optional[float] = None) -> np.ndarray:
-    """Highest EMSA-Se [%] among solutions with EMSA-FAR <= x [alarms/day] (and AA-time <=
-    aa_limit [s]), for every x in grid; NaN where no solution qualifies."""
-    out = np.full(len(grid), np.nan)
-    se, far, aa = _objectives(front)
-    keep = aa <= aa_limit if aa_limit is not None else np.ones(len(se), bool)
-    if not keep.any():
-        return out
-    se, far = se[keep], far[keep]
-    order = np.argsort(far, kind='stable')
-    best = np.maximum.accumulate(se[order])
-    idx = np.searchsorted(far[order], grid, side='right') - 1
-    out[idx >= 0] = best[idx[idx >= 0]]
-    return out
+def detection_at_far(val, test, grid: np.ndarray, aa_limit: Optional[float] = None) -> np.ndarray:
+    """Per x in grid: the validation solution with the highest EMSA-Se among those with EMSA-FAR <=
+    x [alarms/day] (and AA-time <= aa_limit [s]); returns its test EMSA-Se [%] (NaN: none qualifies)."""
+    se, far, aa = _objectives(val)
+    idx = np.flatnonzero(aa <= aa_limit) if aa_limit is not None else np.arange(len(se))
+    chosen = _choose(far[idx], se[idx], np.asarray(grid, float), maximize=True)
+    chosen = _map(idx, chosen)
+    return _report(_objectives(test)[0], chosen)
 
 
-def aa_time_at_se(front, grid: np.ndarray, far_limit: Optional[float] = None) -> np.ndarray:
-    """Shortest AA-time [s] among solutions with EMSA-Se >= x [%] (and EMSA-FAR <= far_limit
-    [alarms/day]), for every x in grid; NaN where no solution qualifies."""
-    out = np.full(len(grid), np.nan)
-    se, far, aa = _objectives(front)
-    keep = far <= far_limit if far_limit is not None else np.ones(len(se), bool)
-    if not keep.any():
-        return out
-    se, aa = se[keep], aa[keep]
-    order = np.argsort(-se, kind='stable')
-    best = np.minimum.accumulate(aa[order])
-    idx = np.searchsorted(-se[order], -grid, side='right') - 1
-    out[idx >= 0] = best[idx[idx >= 0]]
-    return out
+def aa_time_at_se(val, test, grid: np.ndarray, far_limit: Optional[float] = None) -> np.ndarray:
+    """Per x in grid: the validation solution with the shortest AA-time among those with EMSA-Se >=
+    x [%] (and EMSA-FAR <= far_limit [alarms/day]); returns its test AA-time [s] (NaN: none qualifies,
+    or no EMS detection on test data)."""
+    se, far, aa = _objectives(val)
+    idx = np.flatnonzero(far <= far_limit) if far_limit is not None else np.arange(len(se))
+    chosen = _choose(-se[idx], aa[idx], -np.asarray(grid, float), maximize=False)
+    chosen = _map(idx, chosen)
+    return _report(_objectives(test)[2], chosen)
 
 
-def la_detection_at_far(front, grid: np.ndarray, limit: Optional[float] = None) -> np.ndarray:
-    """Highest LA-Se [%] among solutions with LA-FAR <= x [alarms/day]; NaN where none qualifies."""
-    renamed = [{'EMSA_sensitivity': ov['LA_sensitivity'], 'EMSA_false_alarm_rate': ov['LA_false_alarm_rate'],
-                'EMS_response_time': 0.0} for ov in front]
-    return detection_at_far(renamed, grid)
+def la_detection_at_far(val, test, grid: np.ndarray, limit: Optional[float] = None) -> np.ndarray:
+    """Per x in grid: the validation solution with the highest LA-Se among those with LA-FAR <= x
+    [alarms/day]; returns its test LA-Se [%] (NaN where none qualifies)."""
+    def renamed(front):
+        return [{'EMSA_sensitivity': ov['LA_sensitivity'], 'EMSA_false_alarm_rate': ov['LA_false_alarm_rate'],
+                 'EMS_response_time': 0.0} for ov in front]
+    return detection_at_far(renamed(val), renamed(test), grid)
 
 
 # Per slice: file stem, title, curve function, grid, sign (+1: EAGP - FDGP, -1: FDGP - EAGP), axis labels,
@@ -612,36 +473,45 @@ def _clinical_limit(config, objective: str):
     if objective == 'EMSA_false_alarm_rate':
         limit = config.objectives.clinical_nadir[objective] * 86400.0
         return limit, f'EMSA-FAR ≤ {limit:g}/day'
-    # The AA-time nadir is the window end + 1 s, the value of 'never alerted' (those solutions are dropped)
-    limit = float(config.simulation.alarm_margin[1])
+    limit = float(config.objectives.clinical_nadir['EMS_response_time'])
     return limit, f'AA-time ≤ {limit:g} s'
 
 
-def other_slices(pipeline: Pipeline, folds: Sequence[FoldId], output_dir: Path, header: List[str], summary: Optional[list] = None) -> str:
+def other_slices(pipeline: Pipeline, folds: Sequence[FoldId], output_dir: Path, header: List[str], summary: Optional[list] = None,
+                 only: Optional[str] = None) -> str:
     """EMSA-Se vs EMSA-FAR, AA-time vs EMSA-Se and LA-Se vs LA-FAR: figure, report and table each."""
     a, b = POLICIES
     config, alpha, min_frac, rho = _context(pipeline)
-    fronts = {p: [pipeline.pareto(f, 'test', p).pareto_front for f in folds] for p in POLICIES}
+    loaded: dict = {}
+
+    def fronts(p):   # loaded only when a curve is not in the memo
+        if p not in loaded:
+            loaded[p] = [paired_fronts(pipeline, f, p) for f in folds]
+        return loaded[p]
 
     reports = []
     for stem, title, curve, grid, sign, xlabel, ylabel, dlabel, (top_loc, bottom_loc), panels in SLICES:
+        if only is not None and stem != only:
+            continue
         far_axis = grid is FAR_GRID
         unit, fmt = (' alarms/day', '.2g') if far_axis else ('%', 'g')
         diff = f'{b} − {a}' if sign > 0 else f'{a} − {b}'
         lines = [f'# Tier 3: {title}'] + header[1:] + [
-            f'Per fold: the {"highest" if sign > 0 else "shortest"} {ylabel.split(" [")[0]} among the test-front solutions that meet the panel\'s limit, '
-            f'at each {xlabel.split(" [")[0]}; difference {diff}, above 0 = {b} better. Missing where no solution qualifies (never imputed).',
+            f'Per fold: the validation solution with the {"highest" if sign > 0 else "shortest"} {ylabel.split(" [")[0]} among those that meet the panel\'s limit '
+            f'at each {xlabel.split(" [")[0]} (validation values); its test {ylabel.split(" [")[0]} is reported. Difference {diff}, above 0 = {b} better. '
+            f'Missing where no solution qualifies (never imputed).',
             f'Two-sided simultaneous {1 - alpha:.0%} band (single-step max |t|, corrected repeated k-fold variance), one per panel. '
             f'Points are tested where both policies reach them in ≥ {min_frac:.0%} of the folds and in ≥ 3 folds together.', '']
         rows, drawn = [], []
         for key, panel, limit in panels:
             if panel is None:
                 limit, panel = _clinical_limit(config, limit)
-            A, B = (np.array([curve(f, grid, limit) for f in fronts[p]]) for p in POLICIES)
+            A, B = _memo('slice', ([f'{f.r}:{f.k}' for f in folds], stem, np.asarray(grid), limit),
+                         lambda: tuple(np.array([curve(val, test, grid, limit) for val, test in fronts(p)]) for p in POLICIES))
             both, testable = _testable(A, B, min_frac)
             with np.errstate(all='ignore'):
                 d = np.where(both, sign * (B - A), np.nan)
-            res = band.simultaneous_band(np.nan_to_num(d), both, testable, rho, rng.generator(config.seed.base_seed, 'plane_band', key),
+            res = _band(np.nan_to_num(d), both, testable, rho, rng.generator(config.seed.base_seed, 'plane_band', key),
                                          1 - alpha)
             tested = res['tested']
             eagp, fdgp = tested & (res['lower'] > 0), tested & (res['upper'] < 0)
@@ -678,11 +548,12 @@ def other_slices(pipeline: Pipeline, folds: Sequence[FoldId], output_dir: Path, 
                                  f'folds_{b}_better': int((dj > 0).sum()), f'folds_{a}_better': int((dj < 0).sum()), 'folds_tied': int((dj == 0).sum())})
 
         if stem in SIDE_BY_SIDE:   # one panel: curves and band next to each other instead of stacked
-            fig, row = plt.subplots(1, 2, sharex=True, figsize=(9.0, 2.75))
+            fig, row = plt.subplots(1, 2, sharex=True, figsize=(plots.FULL_WIDTH, 2.4))
             axs = row.reshape(2, 1)
             axs[0, 0].set_xlabel(xlabel)
         else:
-            fig, axs = plt.subplots(2, len(drawn), sharex=True, sharey='row', squeeze=False, figsize=(4.5 * len(drawn), 5.0))
+            fig, axs = plt.subplots(2, max(len(drawn), 1), sharex=True, sharey='row', squeeze=False,
+                                    figsize=(plots.COLUMN_WIDTH if len(drawn) <= 1 else plots.FULL_WIDTH, 4.0))
         x_max = grid[0]
         for col, (panel, A, B, res, eagp, fdgp) in enumerate(drawn):
             tested = res['tested']
@@ -711,13 +582,31 @@ def other_slices(pipeline: Pipeline, folds: Sequence[FoldId], output_dir: Path, 
     return '\n\n'.join(reports)
 
 
+def _task(args):
+    """One tier-3 analysis in its own process: (report, summary rows)."""
+    config, variant, fold_texts, output_dir, header, task = args
+    set_memo(config, variant)
+    pipeline = Pipeline(config, progress=False, variant=variant)
+    folds = [FoldId.parse(f) for f in fold_texts]
+    summary: list = []
+    if task == 'far_vs_aa_time':
+        report = far_vs_aa_time(pipeline, folds, output_dir, header, summary)
+    else:
+        report = other_slices(pipeline, folds, output_dir, header, summary, only=task.split(':', 1)[1])
+    return report, summary
+
+
 def run(pipeline: Pipeline, folds: Sequence[FoldId], output_dir: Path, header: List[str]) -> str:
     """All tier-3 slice analyses, and a summary of the inference per panel (tier3_summary.{txt,xlsx})."""
     config, alpha, _, rho = _context(pipeline)
-    summary: list = []
-    reports = [far_vs_aa_time(pipeline, folds, output_dir, header, summary), far_vs_aa_time_by_se(pipeline, folds, output_dir, header),
-               far_ratio_se_comparison(pipeline, folds, output_dir, header),
-               auc_vs_aa_time(pipeline, folds, output_dir, header, summary), other_slices(pipeline, folds, output_dir, header, summary)]
+    # The analyses are independent: one process each (results identical to running them in turn; the summary keeps
+    # the fixed order of the tasks).
+    tasks = ['far_vs_aa_time'] + [f'other:{s[0]}' for s in SLICES]
+    args = [(config, pipeline.variant, [f'{f.r}:{f.k}' for f in folds], output_dir, header, t) for t in tasks]
+    with ProcessPoolExecutor(max_workers=len(tasks)) as pool:
+        results = list(pool.map(_task, args))
+    reports = [r for r, _ in results]
+    summary: list = [row for _, rows in results for row in rows]
     n_test = len(pipeline.participants) // config.cv.k
     lines = ['# Tier 3: summary of the inference per panel'] + header[1:] + [
         f'Every panel: paired difference per fold (above 0 = EAGP better) on a grid, two-sided simultaneous {1 - alpha:.0%} confidence '

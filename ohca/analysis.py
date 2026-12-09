@@ -3,11 +3,11 @@
 Tier 1  confirmatory: hypervolume, corrected repeated k-fold t-test (single test).
 Tier 2  secondary confirmatory: C-metric, R2, IGD+, Epsilon+, Holm across the four.
 Tier 3  where in the objective space the policies differ: two-sided simultaneous confidence
-        bands in the slices EMSA-FAR vs AA-time, AUC vs AA-time, EMSA-Se vs EMSA-FAR, AA-time
-        vs EMSA-Se and LA-Se vs LA-FAR (slices.py).
+        bands in the slices EMSA-FAR vs AA-time, EMSA-Se vs EMSA-FAR, AA-time vs EMSA-Se and
+        LA-Se vs LA-FAR (slices.py).
 Sensitivity: tiers 1 and 2 with the objectives normalised to the observed range instead of the
         clinical box.
-Descriptive: indicator violins, EAF differences, Pareto fronts of a representative fold.
+Descriptive: EAF differences (plots.eaf_difference_2d).
 
 Tiers 1 and 2: H1 is "EAGP is better" (one-sided).
 With a = FDGP and b = EAGP per fold that is mean(a - b) < 0 for hypervolume (higher is
@@ -16,10 +16,13 @@ IGD+ (lower is better) and for the Epsilon+ pair (I(FDGP->EAGP) - I(EAGP->FDGP))
 """
 from __future__ import annotations
 
+import pickle
 import subprocess
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import List, Optional, Sequence
 
+import numpy as np
 import pandas as pd
 
 from . import metrics, plots, slices, stats
@@ -60,22 +63,60 @@ def header(config: Config, folds: Sequence[FoldId], cf: float, title: str) -> Li
     return lines
 
 
-def indicator_table(pipeline: Pipeline, folds: Sequence[FoldId], point_share: bool = False,
-                    space: Optional[metrics.ObjectiveSpace] = None) -> pd.DataFrame:
+def test_front(pipeline: Pipeline, fold: FoldId, policy: str) -> List[dict]:
+    """Test front restricted to the clinical box (metrics.in_clinical_box)."""
+    return metrics.box_front(pipeline.config, pipeline.pareto(fold, 'test', policy).pareto_front)
+
+
+def box_filter_report(pipeline: Pipeline, folds: Sequence[FoldId], output_dir: Path) -> str:
+    """How many test points the clinical-box filter removes, per policy (aggregate)."""
+    config = pipeline.config
+    lines = ['Test-front points outside the clinical box (removed before all summary indicators and the EAF)', '']
+    nadir_far = config.objectives.clinical_nadir['EMSA_false_alarm_rate']
+    for policy in POLICIES:
+        total = removed = no_ems = folds_hit = 0
+        for fold in folds:
+            front = pipeline.pareto(fold, 'test', policy).pareto_front
+            keep = metrics.in_clinical_box(config, front)
+            total += len(front)
+            removed += int((~keep).sum())
+            no_ems += sum(1 for ov in front if not np.isfinite(ov['EMS_response_time']))
+            folds_hit += int((~keep).any())
+        lines.append(f'{policy}: {removed} of {total} test points removed ({100 * removed / max(total, 1):.2f}%) in {folds_hit} of '
+                     f'{len(folds)} folds; of these {no_ems} without any EMS detection on test data (EMS-alert time undefined)')
+    lines.append(f'(clinical box: sensitivities 0-1, false-alarm rates 0-{nadir_far * 86400:g}/day, EMS-alert time '
+                 f'{config.objectives.clinical_ideal["EMS_response_time"]:g} to {config.objectives.clinical_nadir["EMS_response_time"]:g} s)')
+    text = '\n'.join(lines)
+    (output_dir / 'clinical_box_filter.txt').write_text(text, encoding='utf-8')
+    return text
+
+
+def indicator_table(pipeline: Pipeline, folds: Sequence[FoldId], space: Optional[metrics.ObjectiveSpace] = None) -> pd.DataFrame:
     """Per fold and indicator the values of FDGP (a) and EAGP (b), in the clinical-box space
     unless another space is given."""
     config = pipeline.config
     space = space or metrics.ObjectiveSpace(config)
-    weights = metrics.r2_weights(len(space.names), config.analysis.r2_directions)
-    rows = []
-    for fold in folds:
-        A = space.front(pipeline.pareto(fold, 'test', 'FDGP').pareto_front)
-        B = space.front(pipeline.pareto(fold, 'test', 'EAGP').pareto_front)
-        for name, (va, vb) in metrics.pairwise_indicators(A, B, weights).items():
-            rows.append({'fold': fold.name, 'metric': name, 'a': va, 'b': vb})
-        if point_share:
-            rows.append({'fold': fold.name, 'metric': 'HV max single-point share', 'a': metrics.max_point_share(A), 'b': metrics.max_point_share(B)})
+    args = [(config, pipeline.variant, f'{f.r}:{f.k}', space) for f in folds]
+    with ProcessPoolExecutor(max_workers=min(32, len(args))) as pool:   # one split per task; same values as in turn
+        rows = [r for part in pool.map(_fold_indicators, args) for r in part]
     return pd.DataFrame(rows)
+
+
+def _fold_indicators(args) -> List[dict]:
+    """Indicators of one split (memoised on disk: key = split and space)."""
+    config, variant, fold_text, space = args
+    slices.set_memo(config, variant)
+
+    def compute():
+        pipeline = Pipeline(config, progress=False, variant=variant)
+        fold = FoldId.parse(fold_text)
+        weights = metrics.r2_weights(len(space.names), config.analysis.r2_directions)
+        A = space.front(test_front(pipeline, fold, POLICIES[0]))
+        B = space.front(test_front(pipeline, fold, POLICIES[1]))
+        rows = [{'fold': fold.name, 'metric': name, 'a': va, 'b': vb}
+                for name, (va, vb) in metrics.pairwise_indicators(A, B, weights).items()]
+        return rows
+    return slices._memo('indicators', (fold_text, pickle.dumps(space, protocol=4), config.analysis.r2_directions), compute)
 
 
 def confirmatory(config: Config, table: pd.DataFrame, folds: Sequence[FoldId], metric_names: List[str], cf: float,
@@ -95,25 +136,19 @@ def confirmatory(config: Config, table: pd.DataFrame, folds: Sequence[FoldId], m
         la, lb = LABELS.get(m, POLICIES)
         (ma, qa1, qa3), (mb, qb1, qb3) = stats.median_quartiles(a), stats.median_quartiles(b)
         mean, lo, hi, se = stats.corrected_mean_ci(a, b, cf)
-        p_left, p_right = stats.bayesian_correlated_ttest(a, b, cf)
-        p_eagp_better = p_left if ALTERNATIVES[m] == 'less' else p_right
-        _, p_perm = stats.paired_permutation_test(a, b, alternative=ALTERNATIVES[m])
         rejected = holm[m] <= alpha
         lines += [
             f'## {m}  (H1: EAGP better, i.e. mean({la} − {lb}) {"<" if ALTERNATIVES[m] == "less" else ">"} 0)',
             f'{la}: median {ma:.4g} (IQR {qa1:.4g}–{qa3:.4g})',
             f'{lb}: median {mb:.4g} (IQR {qb1:.4g}–{qb3:.4g})',
             f'Mean paired difference {la} − {lb}: {mean:.4g} (corrected 95% CI {lo:.4g} to {hi:.4g})',
-            f'Corrected repeated k-fold t-test [PRIMARY]: p = {raw_p[m]:.4g}'
+            f'Corrected repeated k-fold t-test: p = {raw_p[m]:.4g}'
             + (f', Holm p = {holm[m]:.4g}' if len(metric_names) > 1 else '') + f' → {"rejected" if rejected else "not rejected"} at α = {alpha}',
-            f'Bayesian correlated t-test: P(EAGP better) = {p_eagp_better:.4g}',
-            f'Sign-flip permutation test [uncorrected sensitivity check, ignores fold correlation]: p = {p_perm:.4g}',
             '',
         ]
         records.append({'metric': m, 'label_a': la, 'label_b': lb, 'median_a': ma, 'Q1_a': qa1, 'Q3_a': qa3, 'median_b': mb, 'Q1_b': qb1,
                         'Q3_b': qb3, 'diff_mean': mean, 'diff_CI_low': lo, 'diff_CI_high': hi, 'corrected_SE': se,
-                        'p_corrected_t': raw_p[m], 'p_holm': holm[m], 'rejected': rejected, 'P_EAGP_better': p_eagp_better,
-                        'p_permutation_uncorrected': p_perm, 'n_folds': len(folds)})
+                        'p_corrected_t': raw_p[m], 'p_holm': holm[m], 'rejected': rejected, 'n_folds': len(folds)})
     report = '\n'.join(lines)
     (output_dir / f'{name}.txt').write_text(report, encoding='utf-8')
     with pd.ExcelWriter(output_dir / f'{name}.xlsx') as writer:
@@ -129,7 +164,10 @@ def observed_range_sensitivity(pipeline: Pipeline, folds: Sequence[FoldId], cf: 
     indicators_per_fold.csv, tier1_hypervolume.*, tier2_indicators.*}."""
     config = pipeline.config
     clinical = metrics.ObjectiveSpace(config)
-    space = clinical.observed_range([pipeline.pareto(f, 'test', p).pareto_front for f in folds for p in POLICIES])
+    try:
+        space = clinical.observed_range([test_front(pipeline, f, p) for f in folds for p in POLICIES])
+    except ValueError as e:   # an objective without spread over all fronts: nothing to normalise to
+        return f'Sensitivity analysis (observed range) not computed: {e}'
     lines = header(config, folds, cf, 'Sensitivity analysis: indicators normalised to the observed range') + [
         'Each objective is rescaled to [0, 1] with the minimum and maximum over the non-dominated test fronts of both policies',
         'over all folds (after the log10(FAR/day + floor) transform and the sign flip), instead of the clinical ideal and nadir.',
@@ -151,21 +189,14 @@ def observed_range_sensitivity(pipeline: Pipeline, folds: Sequence[FoldId], cf: 
                      'Sensitivity analysis (observed range), tier 2: secondary indicators (Holm)')])
 
 
-def violin_figure(table: pd.DataFrame, folds: Sequence[FoldId], metric_names: List[str], output: Path) -> None:
-    values = {m: table[table.metric == m].set_index('fold').loc[[f.name for f in folds], ['a', 'b']].to_numpy(float) for m in metric_names}
-    plots.metric_violins(values, LABELS, output)
-
-
-def convergence_table(pipeline: Pipeline, folds: Sequence[FoldId]) -> pd.DataFrame:
-    rows = []
-    for fold in folds:
-        for policy in POLICIES:
-            res = pipeline.optimization(fold, policy)
-            rows.append({'fold': fold.name, 'policy': policy, 'n_eval': res.n_eval, 'generations': len(res.history),
-                         'final_hv': res.final_hv, 'terminated_by': res.terminated_by, 'exec_time_s': res.exec_time,
-                         'val_front_size': len(pipeline.pareto(fold, 'val', policy).pareto_set),
-                         'test_front_size': len(pipeline.pareto(fold, 'test', policy).pareto_set)})
-    return pd.DataFrame(rows)
+def _eaf_task(args) -> None:
+    """EAF-difference figure in its own process (runs next to the tiers)."""
+    config, variant, fold_texts, output_dir = args
+    pipeline = Pipeline(config, progress=False, variant=variant)
+    folds = [FoldId.parse(f) for f in fold_texts]
+    plots.eaf_difference_2d([test_front(pipeline, f, POLICIES[0]) for f in folds],
+                            [test_front(pipeline, f, POLICIES[1]) for f in folds],
+                            POLICIES, config.objectives.minimization, output_dir / 'eaf_difference')
 
 
 def run(pipeline: Pipeline, folds: Sequence[FoldId]) -> None:
@@ -176,31 +207,21 @@ def run(pipeline: Pipeline, folds: Sequence[FoldId]) -> None:
     output_dir = config.paths.resolve('results_dir')
     output_dir.mkdir(parents=True, exist_ok=True)
     cf = correction_factor(config, len(folds), len(pipeline.participants))
+    eaf_pool = ProcessPoolExecutor(max_workers=1)
+    eaf_job = eaf_pool.submit(_eaf_task, (config, pipeline.variant, [f'{f.r}:{f.k}' for f in folds], output_dir))
 
-    full = indicator_table(pipeline, folds, point_share=True)
-    full.to_csv(output_dir / 'indicators_per_fold.csv', index=False)
-    table = full[full.metric != 'HV max single-point share']
-    convergence_table(pipeline, folds).to_csv(output_dir / 'optimization_per_fold.csv', index=False)
-    share = full[full.metric == 'HV max single-point share']
-    print(f'Largest single-point share of a test-front hypervolume: FDGP median {share.a.median():.3f} (max {share.a.max():.3f}), '
-          f'EAGP median {share.b.median():.3f} (max {share.b.max():.3f})')
+    print(box_filter_report(pipeline, folds, output_dir))
+    table = indicator_table(pipeline, folds)
+    table.to_csv(output_dir / 'indicators_per_fold.csv', index=False)
 
     if len(folds) >= 2:
         print(confirmatory(config, table, folds, TIER1, cf, output_dir, 'tier1_hypervolume', 'Tier 1: hypervolume (confirmatory)'))
         print(confirmatory(config, table, folds, TIER2, cf, output_dir, 'tier2_indicators', 'Tier 2: secondary indicators (Holm)'))
         print(observed_range_sensitivity(pipeline, folds, cf, output_dir))
         print(slices.run(pipeline, folds, output_dir, header(config, folds, cf, 'Tier 3')))
-        violin_figure(table, folds, TIER1 + TIER2, output_dir / 'indicator_violins')
     else:
         print('Only one completed fold: inferential tiers skipped (indicator table and figures only).')
 
-    plots.eaf_difference_2d([pipeline.pareto(f, 'test', 'FDGP').pareto_front for f in folds],
-                            [pipeline.pareto(f, 'test', 'EAGP').pareto_front for f in folds],
-                            POLICIES, config.objectives.minimization, output_dir / 'eaf_difference')
-    hv = table[table.metric == 'Hypervolume'].set_index('fold')[['a', 'b']].mean(axis=1)
-    representative = hv.sort_values().index[len(hv) // 2]
-    fold = FoldId.parse(representative)
-    fronts = {p: pipeline.pareto(fold, 'test', p).pareto_front for p in POLICIES}
-    plots.pareto_slices(fronts, output_dir / 'pareto_fronts_example')
-
-    print(f'Results written to {output_dir} (representative fold for the Pareto fronts: {representative})')
+    eaf_job.result()
+    eaf_pool.shutdown()
+    print(f'Results written to {output_dir}')

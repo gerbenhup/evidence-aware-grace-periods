@@ -77,14 +77,15 @@ class Evaluator:
         self.replications = int(replications)
         self.sm = np.ascontiguousarray(config.stochastic_matrix)
         self.bounds = np.array(config.threshold_bounds, dtype=np.float64)
-        self.prevalence = config.prevalence
+        self.prior0 = config.stationary_odds
         self.dt = config.model.delta_t
         self.m0, self.m1 = map(float, config.simulation.alarm_margin)
 
     @staticmethod
     def stream_key_for(config: Config, fold, dataset: str, policy: str) -> np.uint64:
-        """Key of the response-time draws; each policy has its own stream."""
-        return rng.uint64_key(config.seed.base_seed, 'user', fold.r, fold.k, dataset, POLICY_IDS[policy] + 1)
+        """Key of the response-time draws. Both policies share the stream (common random numbers):
+        the n-th draw on a record in a replication is the same number for FDGP and EAGP."""
+        return rng.uint64_key(config.seed.base_seed, 'user', fold.r, fold.k, dataset)
 
     def params(self, X: np.ndarray) -> np.ndarray:
         X = np.atleast_2d(np.asarray(X, dtype=np.float64))
@@ -96,7 +97,7 @@ class Evaluator:
         r = self.records
         return kernels.evaluate_batch(
             self.policy_id, self.params(X), r.lrd_all, r.ann_all, r.offsets, r.onsets, r.rec_keys,
-            self.prevalence, self.sm, self.dt, self.bounds, self.m0, self.m1,
+            self.prior0, self.sm, self.dt, self.bounds, self.m0, self.m1,
             self.stream_key, self.replications, self.config.simulation.rep_block,
             self.user_response.icdf_x, self.user_response.icdf_y, self.user_response.sf_table,
         )
@@ -108,8 +109,8 @@ class Evaluator:
             la_far = S[:, 2] / S[:, 6]
             emsa_sens = S[:, 3] / (S[:, 3] + S[:, 4])
             emsa_far = S[:, 5] / S[:, 6]
-            # Mean over detected events; without any detection m1 + 1 s
-            rt = np.where(S[:, 8] > 0, S[:, 7] / np.maximum(S[:, 8], 1), self.m1 + 1.0)
+            # Mean over detected events; undefined (NaN) without any EMS detection
+            rt = np.where(S[:, 8] > 0, S[:, 7] / np.maximum(S[:, 8], 1), np.nan)
         return np.column_stack([la_sens, la_far, emsa_sens, emsa_far, rt])
 
     def evaluate(self, X: np.ndarray) -> np.ndarray:

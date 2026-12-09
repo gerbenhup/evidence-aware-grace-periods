@@ -31,10 +31,12 @@ def create_participants(config: Config) -> None:
     the private map back to the keys."""
     with h5py.File(config.paths.resolve('data_file'), 'r') as hf:
         keys = sorted(k for k in hf.keys() if len(hf[k]) > 0)
+        # analysed occlusions per participant, for the stratified cross-validation (cv.py)
+        n_occ = [sum(bool((hf[k][r]['ANN'][:] == 1).any()) for r in hf[k]) for k in keys]
     ids = [f'{i + 1:03d}' for i in range(len(keys))]
     path = config.paths.resolve('participants_file')
     path.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame({'participant_id': ids}).to_csv(path, index=False)
+    pd.DataFrame({'participant_id': ids, 'n_occlusions': n_occ}).to_csv(path, index=False)
     id_map_path(config).parent.mkdir(parents=True, exist_ok=True)
     id_map_path(config).write_text(json.dumps(dict(zip(ids, keys)), indent=1), encoding='utf-8')
     print(f'{len(ids)} participants written to {path}')

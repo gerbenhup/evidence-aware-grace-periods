@@ -18,6 +18,7 @@ from typing import Callable, Iterator, List, Optional, Tuple
 
 import numpy as np
 import scipy.optimize
+from numba import njit, prange
 import scipy.signal
 import scipy.special
 
@@ -59,15 +60,52 @@ def configure_tensorflow(gpu: Optional[int], memory_limit_mb: Optional[int], thr
 # Preprocessing
 # ---------------------------------------------------------------------------
 
+@njit(parallel=True, cache=True)
+def _roll_1d(x, w, kind):
+    """Statistic of every full trailing window of x (kind 0 mean, 1 population SD, 2 max, 3 min);
+    per window the same two-pass computation as numpy, in parallel."""
+    m = x.shape[0] - w + 1
+    out = np.empty(max(m, 0))
+    for i in prange(m):
+        if kind == 2 or kind == 3:
+            v = x[i]
+            for j in range(i + 1, i + w):
+                if (kind == 2 and x[j] > v) or (kind == 3 and x[j] < v):
+                    v = x[j]
+            out[i] = v
+        else:
+            s = 0.0
+            for j in range(i, i + w):
+                s += x[j]
+            mean = s / w
+            if kind == 0:
+                out[i] = mean
+            else:
+                q = 0.0
+                for j in range(i, i + w):
+                    d = x[j] - mean
+                    q += d * d
+                out[i] = np.sqrt(q / w)
+    return out
+
+
+_KINDS = {np.mean: 0, np.std: 1, np.max: 2, np.min: 3}
+
+
 def _rolling(x: np.ndarray, window: int, fn: Callable) -> np.ndarray:
     """Trailing rolling statistic; the first window-1 samples repeat the first full window."""
-    values = fn(np.lib.stride_tricks.sliding_window_view(x, window, axis=0), axis=-1)
+    x = np.asarray(x)
+    if x.ndim == 1 and fn in _KINDS:
+        values = _roll_1d(np.ascontiguousarray(x, dtype=np.float64), window, _KINDS[fn])
+    else:
+        values = fn(np.lib.stride_tricks.sliding_window_view(x, window, axis=0), axis=-1)
     return np.pad(values, ((window - 1, 0),) + ((0, 0),) * (values.ndim - 1), mode='edge')
 
 
 class Preprocessing:
 
-    def __init__(self, fs: float, ppg_fc, acc_fc: float, sw_window: int, c: float, acc_std: np.ndarray, acc_std_std: float) -> None:
+    def __init__(self, fs: float, ppg_fc, acc_fc: float, sw_window: int, c: float, acc_std: np.ndarray, acc_std_std: float,
+                 zcr_mean: float = 0.0, zcr_std: float = 1.0, der_mean: float = 0.0, der_std: float = 1.0) -> None:
         self.fs = fs
         self.ppg_fc = tuple(ppg_fc)
         self.acc_fc = acc_fc
@@ -75,6 +113,9 @@ class Preprocessing:
         self.c = c
         self.acc_std = np.asarray(acc_std)
         self.acc_std_std = acc_std_std
+        # zero-crossing rate and waveform sharpness: standardised with training-set mean and SD
+        self.zcr_mean, self.zcr_std = zcr_mean, zcr_std
+        self.der_mean, self.der_std = der_mean, der_std
         self.sos_ppg = scipy.signal.butter(4, self.ppg_fc, btype='bandpass', output='sos', fs=fs)
         self.sos_acc = scipy.signal.butter(4, acc_fc, btype='highpass', output='sos', fs=fs)
 
@@ -96,6 +137,7 @@ class Preprocessing:
     def create(records: List[RecordData], cfg: DetectorConfig) -> 'Preprocessing':
         proto = Preprocessing(records[0].fs, cfg.ppg_fc, cfg.acc_fc, cfg.sw_window, 1.0, np.ones(3), 1.0)
         collection_c, collection_acc, collection_acc_std = [], [], []
+        moments = np.zeros((2, 3))   # per feature (zcr, sharpness): count, sum, sum of squares
         for record in records:
             signals, annotations = record.fetch()
             ppg_s, acc_s = proto.filtered(signals)
@@ -105,39 +147,52 @@ class Preprocessing:
             collection_c.append(ppg_pp[rest])
             collection_acc.append(acc_s)
             collection_acc_std.append(acc_norm_std)
+            for row, values in enumerate(proto._ppg_shape(ppg_s)):
+                moments[row] += (len(values), values.sum(), np.square(values).sum())
+        mean = moments[:, 1] / moments[:, 0]
+        sd = np.sqrt(moments[:, 2] / moments[:, 0] - mean ** 2)
         return Preprocessing(
             records[0].fs, cfg.ppg_fc, cfg.acc_fc, cfg.sw_window,
             c=float(np.percentile(np.concatenate(collection_c), cfg.c_percentile)),
             acc_std=np.std(np.concatenate(collection_acc), axis=0),
             acc_std_std=float(np.std(np.concatenate(collection_acc_std))),
+            zcr_mean=float(mean[0]), zcr_std=float(sd[0]), der_mean=float(mean[1]), der_std=float(sd[1]),
         )
+
+    def _ppg_shape(self, ppg_s: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Zero-crossing rate (periodicity proxy) and waveform sharpness, unscaled."""
+        w = self.sw_window
+        ppg_std = _rolling(ppg_s, w, np.std)
+        crossings = (np.abs(np.diff(np.sign(ppg_s), prepend=np.sign(ppg_s[0]))) > 0).astype(np.float64)
+        zcr = _rolling(crossings, w, np.mean)
+        vpg_std = _rolling(np.diff(ppg_s, prepend=ppg_s[0]) * self.fs, w, np.std)
+        return zcr, vpg_std / (ppg_std + 1e-10)
 
     def apply(self, signals: np.ndarray) -> np.ndarray:
         ppg_s, acc_s = self.filtered(signals)
         w = self.sw_window
         ppg_std = _rolling(ppg_s, w, np.std)                                                   # pulsatility amplitude
-        crossings = (np.abs(np.diff(np.sign(ppg_s), prepend=np.sign(ppg_s[0]))) > 0).astype(np.float64)
-        ppg_zcr = _rolling(crossings, w, np.mean)                                              # periodicity proxy
-        vpg_std = _rolling(np.diff(ppg_s, prepend=ppg_s[0]) * self.fs, w, np.std)
-        ppg_der = vpg_std / (ppg_std + 1e-10)                                                  # waveform sharpness
+        ppg_zcr, ppg_der = self._ppg_shape(ppg_s)                                              # periodicity, sharpness
         acc_norm_std = _rolling(np.sqrt(np.sum(np.square(acc_s), axis=-1)), w, np.std)         # motion context
         features = np.column_stack([
             np.arcsinh(ppg_s / self.c),
             acc_s / self.acc_std,
             np.arcsinh(ppg_std / self.c),
-            ppg_zcr,
-            ppg_der / (2 * np.pi * self.ppg_fc[1]),
+            (ppg_zcr - self.zcr_mean) / self.zcr_std,
+            (ppg_der - self.der_mean) / self.der_std,
             acc_norm_std / self.acc_std_std,
         ])
         return features.astype(np.float32)
 
     def to_dict(self) -> dict:
         return {'fs': self.fs, 'ppg_fc': list(self.ppg_fc), 'acc_fc': self.acc_fc, 'sw_window': self.sw_window, 'c': self.c,
-                'acc_std': self.acc_std.tolist(), 'acc_std_std': self.acc_std_std}
+                'acc_std': self.acc_std.tolist(), 'acc_std_std': self.acc_std_std,
+                'zcr_mean': self.zcr_mean, 'zcr_std': self.zcr_std, 'der_mean': self.der_mean, 'der_std': self.der_std}
 
     @staticmethod
     def from_dict(d: dict) -> 'Preprocessing':
-        return Preprocessing(d['fs'], d['ppg_fc'], d['acc_fc'], d['sw_window'], d['c'], np.array(d['acc_std']), d['acc_std_std'])
+        return Preprocessing(d['fs'], d['ppg_fc'], d['acc_fc'], d['sw_window'], d['c'], np.array(d['acc_std']), d['acc_std_std'],
+                             d['zcr_mean'], d['zcr_std'], d['der_mean'], d['der_std'])
 
 
 # ---------------------------------------------------------------------------
@@ -262,13 +317,21 @@ def focal_loss(gamma: float):
 # ---------------------------------------------------------------------------
 
 class Calibration:
-    """Temperature and bias scaling of the logits: (z - b) / T, fitted by maximum likelihood."""
+    """Temperature and bias scaling of the logits: (z - b) / T, fitted by maximum likelihood.
 
-    def __init__(self, T: float, b: float, nll_before: float, nll_after: float) -> None:
-        self.T, self.b, self.nll_before, self.nll_after = T, b, nll_before, nll_after
+    The calibrated logit is the log posterior odds of an occlusion under the class balance of the
+    calibration data, whose log prior odds are C = log(p / (1 - p)), p the mean target. So the
+    log-likelihood ratio of the sensor data is (z - b) / T - C (appendix, Equation D.4)."""
+
+    def __init__(self, T: float, b: float, nll_before: float, nll_after: float, C: float) -> None:
+        self.T, self.b, self.nll_before, self.nll_after, self.C = T, b, nll_before, nll_after, C
 
     def apply(self, z: np.ndarray) -> np.ndarray:
         return (z - self.b) / self.T
+
+    def llr(self, z: np.ndarray) -> np.ndarray:
+        """Log-likelihood ratio of all sensor data up to each step."""
+        return self.apply(z) - self.C
 
     @staticmethod
     def fit(z: np.ndarray, y: np.ndarray) -> 'Calibration':
@@ -281,10 +344,12 @@ class Calibration:
             return nll, np.array([-np.mean(residual * scaled), -np.mean(residual) / T])
 
         result = scipy.optimize.minimize(nll_and_grad, x0=np.zeros(2), jac=True, method='L-BFGS-B', options={'gtol': 1e-10, 'ftol': 1e-12})
-        return Calibration(float(np.exp(result.x[0])), float(result.x[1]), float(nll_and_grad(np.zeros(2))[0]), float(result.fun))
+        p = float(np.mean(y))
+        return Calibration(float(np.exp(result.x[0])), float(result.x[1]), float(nll_and_grad(np.zeros(2))[0]), float(result.fun),
+                           float(np.log(p / (1 - p))))
 
     def to_dict(self) -> dict:
-        return {'T': self.T, 'b': self.b, 'nll_before': self.nll_before, 'nll_after': self.nll_after}
+        return {'T': self.T, 'b': self.b, 'nll_before': self.nll_before, 'nll_after': self.nll_after, 'C': self.C}
 
 
 # ---------------------------------------------------------------------------
@@ -377,4 +442,4 @@ class Detector:
         model = build_model(meta['L'], meta['C'])
         model.load_weights(str(directory / 'weights.h5'))
         c = meta['calibration']
-        return Detector(Preprocessing.from_dict(meta['preprocessing']), model, Calibration(c['T'], c['b'], c['nll_before'], c['nll_after']), meta['history'], meta['L'])
+        return Detector(Preprocessing.from_dict(meta['preprocessing']), model, Calibration(c['T'], c['b'], c['nll_before'], c['nll_after'], c['C']), meta['history'], meta['L'])

@@ -2,7 +2,7 @@
 import os as _os
 import sys as _sys
 
-__version__ = '1.0.0'
+__version__ = '2.0.0'
 
 # Intel MKL's threading layer can crash on the first LAPACK call on some Windows setups; the
 # sequential layer suffices (numba and TensorFlow have their own thread pools). MKL reads the

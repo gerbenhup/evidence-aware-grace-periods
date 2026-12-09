@@ -1,7 +1,8 @@
-# Generated or private
-output/
-results/
+# Generated, private or not part of the release
+output*/
+results*/
 archive/
+export/
 data/beca-s1_wearable_occlusions/
 
 # Python / tooling
@@ -9,5 +10,6 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .vscode/
+.claude/
 ~$*
 Thumbs.db

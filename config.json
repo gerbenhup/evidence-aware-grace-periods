@@ -1,6 +1,7 @@
 {
     "paths": {
         "data_file": "data/beca-s1_wearable_occlusions/dataset.h5",
+        "raw_dir": "data/beca-s1_wearable_occlusions/raw_data",
         "participants_file": "output/participants.csv",
         "user_response_file": "data/beca-s7_alarm_response/response_time_survival.csv",
         "output_dir": "output",
@@ -9,12 +10,22 @@
     "seed": {
         "base_seed": 20260928
     },
+    "segmentation": {
+        "timezone": "Europe/Amsterdam",
+        "post_event_s": 900.0,
+        "min_event_s": 10.0,
+        "min_lead_in_s": 60.0,
+        "anchor_match_s": 300.0,
+        "anchor_exclude_s": 900.0,
+        "min_record_s": 60.0,
+        "min_anchored": 0.95
+    },
     "data": {
         "L": 32
     },
     "cv": {
         "k": 10,
-        "r": 5,
+        "r": 10,
         "n_val": 18
     },
     "detector": {
@@ -42,7 +53,8 @@
         "lambda_": 0.000823,
         "T": 31536000.0,
         "D": 600.0,
-        "delta_t": 1.0
+        "delta_t": 1.0,
+        "extension": "level_noise"
     },
     "simulation": {
         "alarm_margin": [
@@ -73,9 +85,9 @@
             "LA_false_alarm_rate": 0.00011574074074074075,
             "EMSA_sensitivity": 0.0,
             "EMSA_false_alarm_rate": 0.00011574074074074075,
-            "EMS_response_time": 91.0
+            "EMS_response_time": 90.0
         },
-        "far_floor_per_day": 0.01
+        "far_floor_per_day": 0.001
     },
     "optimization": {
         "pop_size": 80,

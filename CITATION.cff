@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the article."
+title: "Evidence-aware grace periods for smartwatch-based out-of-hospital cardiac arrest detection: analysis code"
+version: 2.0.0
+license: MIT
+repository-code: "https://github.com/gerbenhup/evidence-aware-grace-periods"
+authors:
+  - family-names: Hup
+    given-names: Roelof G.
+    orcid: "https://orcid.org/0000-0003-2037-1856"
+preferred-citation:
+  type: article
+  title: "Evidence-Aware Grace Periods for Smartwatch-Based Out-of-Hospital Cardiac Arrest Detection"
+  authors:
+    - family-names: Hup
+      given-names: Roelof G.
+    - family-names: Bouchnaf
+      given-names: Chaimae
+    - family-names: Tan
+      given-names: Hanno L.
+    - family-names: Haakma
+      given-names: Reinder
+    - family-names: Long
+      given-names: Xi
+    - family-names: Vullings
+      given-names: Rik

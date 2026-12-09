@@ -33,9 +33,11 @@ POLICIES = ('FDGP', 'EAGP')
 
 class Pipeline:
 
-    def __init__(self, config: Config, progress: bool = True) -> None:
+    def __init__(self, config: Config, progress: bool = True, variant: Optional[str] = None) -> None:
+        """variant: a robustness variant (robustness.VARIANTS) whose re-simulated test fronts replace the main ones."""
         self.config = config
         self.progress = progress
+        self.variant = variant
         self.participants: pd.DataFrame = load_participants(config.paths.resolve('participants_file'))
 
     # ---- paths --------------------------------------------------------------
@@ -102,7 +104,8 @@ class Pipeline:
             if cache.is_valid(path, detection_hash):
                 continue
             gen = rng.generator(base, 'extend', fold.r, fold.k, record.participant_id, record.record_id)
-            DetectionData.create(record, detector, cfg.max_latency_steps, gen).save(path, detection_hash)
+            DetectionData.create(record, detector, cfg.max_latency_steps, gen, cfg.onset_probability, 1 / cfg.model.D,
+                                 cfg.model.extension).save(path, detection_hash)
         del detector
         _release()
 
@@ -148,11 +151,23 @@ class Pipeline:
 
     # ---- results ------------------------------------------------------------
 
+    def variant_path(self, fold: FoldId, policy: str) -> Path:
+        """Test front of a robustness variant."""
+        return self.config.paths.resolve('output_dir') / 'robustness' / self.variant / f'{fold.name}-{policy}.pkl'
+
+    def variant_hash(self) -> str:
+        return f'{self.config.stage_hash("optimize")}-{self.variant}'
+
     def completed_folds(self, folds: List[FoldId]) -> List[FoldId]:
         stage_hash = self.config.stage_hash('optimize')
-        return [f for f in folds if all(cache.is_valid(self.pareto_path(f, 'test', p), stage_hash) for p in POLICIES)]
+        done = [f for f in folds if all(cache.is_valid(self.pareto_path(f, 'test', p), stage_hash) for p in POLICIES)]
+        if self.variant:
+            done = [f for f in done if all(cache.is_valid(self.variant_path(f, p), self.variant_hash()) for p in POLICIES)]
+        return done
 
     def pareto(self, fold: FoldId, dataset: str, policy: str) -> Pareto:
+        if dataset == 'test' and self.variant:
+            return cache.load_pickle(self.variant_path(fold, policy), self.variant_hash())
         return cache.load_pickle(self.pareto_path(fold, dataset, policy), self.config.stage_hash('optimize'))
 
     def optimization(self, fold: FoldId, policy: str) -> OptimizationResult:

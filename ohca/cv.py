@@ -2,8 +2,9 @@
 
 Each repetition r draws one partition of the participants into K folds of equal size. Fold
 (r, k) tests on fold k; the remaining participants are split into train/val by a seeded
-draw. Participants are the sampling unit, so all records of a participant always end up in
-the same set.
+draw. Both draws are stratified by each participant's number of analysed occlusions
+(`_stratified_deal`), so the folds hold similar numbers of occlusions. Participants are the
+sampling unit, so all records of a participant always end up in the same set.
 """
 from __future__ import annotations
 
@@ -73,8 +74,24 @@ def _deal(members: Sequence[str], n_groups: int, gen: np.random.Generator) -> Li
     return groups
 
 
+def _stratified_deal(participants: pd.DataFrame, n_groups: int, gen: np.random.Generator) -> List[List[str]]:
+    """Stratified by the number of analysed occlusions: participants sorted by that number (ties
+    by id) form blocks of n_groups; each block is shuffled and dealt one participant per group, so
+    every group gets one participant from each block."""
+    if len(participants) % n_groups != 0:
+        raise ValueError(f'{len(participants)} participants cannot be dealt into {n_groups} equal groups')
+    order = participants.sort_values(['n_occlusions', 'participant_id'], kind='stable')['participant_id'].tolist()
+    groups: List[List[str]] = [[] for _ in range(n_groups)]
+    for b in range(0, len(order), n_groups):
+        block = order[b:b + n_groups]
+        gen.shuffle(block)
+        for g, member in enumerate(block):
+            groups[g].append(member)
+    return groups
+
+
 def partition(participants: pd.DataFrame, k: int, gen: np.random.Generator) -> List[List[str]]:
-    return _deal(participants['participant_id'], k, gen)
+    return _stratified_deal(participants, k, gen)
 
 
 def make_split(config: Config, participants: pd.DataFrame, fold: FoldId) -> FoldSplit:
@@ -91,8 +108,8 @@ def make_split(config: Config, participants: pd.DataFrame, fold: FoldId) -> Fold
     n_val = config.cv.n_val
     if (n - n_test) % n_val != 0:
         raise ValueError('cv.n_val must divide the number of non-test participants')
-    inner = _deal(
-        rest['participant_id'],
+    inner = _stratified_deal(
+        rest,
         (n - n_test) // n_val,
         rng.generator(config.seed.base_seed, 'inner', fold.r, fold.k),
     )

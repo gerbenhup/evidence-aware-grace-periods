@@ -11,6 +11,14 @@ Random user-response delays come from a counter-based generator (SplitMix64 fina
 of its coordinates, so results do not depend on thread count, evaluation order or
 batching.
 
+Time convention: an alarm is dated at the start of the step in which it is raised. It counts as a
+detection when that time lies in [onset + alarm_margin[0], onset + alarm_margin[1]], and the
+EMS-alert time is measured to the same point: (first EMS step - onset) * dt, in [-10, 90] s.
+
+Filter: the prior odds of the first step are the stationary odds O* = pi / r (`prior0`); every later
+step propagates the posterior odds through the two-state chain (`_predict`) and multiplies by the
+step's evidence (sensor dLLR, see detection.py; wearer response or silence for EAGP).
+
 Stats vector layout (float64[N_STATS]):
     0 LA_TP  1 LA_FN  2 LA_FP  3 EMSA_TP  4 EMSA_FN  5 EMSA_FP
     6 monitored time  7 sum of EMS response times  8 number of EMS response times
@@ -119,6 +127,12 @@ def eagp_thresholds(params, bounds):
     return la_lower, la_upper, ems_lower, ems_upper
 
 
+@njit(inline='always', cache=True)
+def _predict(posterior, sm00, sm01, sm10, sm11):
+    """Prior odds of OHCA at the next step: the posterior odds propagated through the two-state chain."""
+    return (sm01 + sm11 * posterior) / (sm00 + sm10 * posterior)
+
+
 # ---------------------------------------------------------------------------
 # Online objective bookkeeping
 # ---------------------------------------------------------------------------
@@ -153,7 +167,7 @@ def _finalize(out, has_event, onset, n_steps, dt,
             out[3] = 1.0
             out[4] = 0.0
             out[5] = ems_before
-            out[7] = (ems_first - onset + 1.0) * dt
+            out[7] = (ems_first - onset) * dt
             out[8] = 1.0
         else:
             out[3] = 0.0
@@ -179,7 +193,7 @@ def _finalize(out, has_event, onset, n_steps, dt,
 # ---------------------------------------------------------------------------
 
 @njit(cache=True)
-def _run_fdgp(out, params, lrd, ann, onset, prevalence, sm, dt, bounds, m0, m1,
+def _run_fdgp(out, params, lrd, ann, onset, prior0, sm, dt, bounds, m0, m1,
               state_key, icdf_x, icdf_y):
     UILLR = params[0]
     grace_period = params[2]
@@ -213,9 +227,9 @@ def _run_fdgp(out, params, lrd, ann, onset, prevalence, sm, dt, bounds, m0, m1,
         ems = False
         if state == 0 or state == 1:
             if state == 0:
-                prior = prevalence / (1.0 - prevalence)
+                prior = prior0
             else:
-                prior = (sm01 + sm11 * posterior) / (sm00 + sm10 * posterior)
+                prior = _predict(posterior, sm00, sm01, sm10, sm11)
             posterior = prior * lrd[step]
             if posterior > threshold:
                 local = True
@@ -232,7 +246,7 @@ def _run_fdgp(out, params, lrd, ann, onset, prevalence, sm, dt, bounds, m0, m1,
         elif state == 2:
             if ann[step]:
                 urs = INF
-            prior = (sm01 + sm11 * posterior) / (sm00 + sm10 * posterior)
+            prior = _predict(posterior, sm00, sm01, sm10, sm11)
             if step >= urs:
                 posterior = prior * lrd[step] * UILLR_exp
                 state = 1
@@ -247,7 +261,7 @@ def _run_fdgp(out, params, lrd, ann, onset, prevalence, sm, dt, bounds, m0, m1,
         else:
             if ann[step]:
                 urs = INF
-            prior = (sm01 + sm11 * posterior) / (sm00 + sm10 * posterior)
+            prior = _predict(posterior, sm00, sm01, sm10, sm11)
             if step >= urs:
                 posterior = prior * lrd[step] * UILLR_exp
                 state = 1
@@ -278,7 +292,7 @@ def _run_fdgp(out, params, lrd, ann, onset, prevalence, sm, dt, bounds, m0, m1,
 
 
 @njit(cache=True)
-def _run_eagp(out, params, lrd, ann, onset, prevalence, sm, dt, bounds, m0, m1,
+def _run_eagp(out, params, lrd, ann, onset, prior0, sm, dt, bounds, m0, m1,
               state_key, icdf_x, icdf_y, sf_table):
     UILLR = params[0]
     la_lower, la_upper, ems_lower, ems_upper = eagp_thresholds(params, bounds)
@@ -312,9 +326,9 @@ def _run_eagp(out, params, lrd, ann, onset, prevalence, sm, dt, bounds, m0, m1,
         ems = False
         if state == 0 or state == 1:
             if state == 0:
-                prior = prevalence / (1.0 - prevalence)
+                prior = prior0
             else:
-                prior = (sm01 + sm11 * posterior) / (sm00 + sm10 * posterior)
+                prior = _predict(posterior, sm00, sm01, sm10, sm11)
             posterior = prior * lrd[step]
             if posterior > ems_upper or posterior > la_upper:
                 local = True
@@ -342,9 +356,10 @@ def _run_eagp(out, params, lrd, ann, onset, prevalence, sm, dt, bounds, m0, m1,
                 LRA = sf_table[t_idx - 1] / sf_table[t_idx]
             else:
                 LRA = 1.0
-            prior = (sm01 + sm11 * posterior) / (sm00 + sm10 * posterior)
+            prior = _predict(posterior, sm00, sm01, sm10, sm11)
             if step >= urs:
-                posterior = prior * lrd[step] * LRA * UILLR_exp
+                # the wearer responded in this step: response evidence only, no non-response evidence
+                posterior = prior * lrd[step] * UILLR_exp
                 state = 1
             elif state == 2:
                 posterior = prior * lrd[step] * LRA
@@ -389,12 +404,12 @@ def _run_eagp(out, params, lrd, ann, onset, prevalence, sm, dt, bounds, m0, m1,
 
 
 @njit(cache=True)
-def simulate_record(out, policy, params, lrd, ann, onset, prevalence, sm, dt, bounds, m0, m1,
+def simulate_record(out, policy, params, lrd, ann, onset, prior0, sm, dt, bounds, m0, m1,
                     state_key, icdf_x, icdf_y, sf_table):
     if policy == FDGP:
-        _run_fdgp(out, params, lrd, ann, onset, prevalence, sm, dt, bounds, m0, m1, state_key, icdf_x, icdf_y)
+        _run_fdgp(out, params, lrd, ann, onset, prior0, sm, dt, bounds, m0, m1, state_key, icdf_x, icdf_y)
     else:
-        _run_eagp(out, params, lrd, ann, onset, prevalence, sm, dt, bounds, m0, m1, state_key, icdf_x, icdf_y, sf_table)
+        _run_eagp(out, params, lrd, ann, onset, prior0, sm, dt, bounds, m0, m1, state_key, icdf_x, icdf_y, sf_table)
 
 
 # ---------------------------------------------------------------------------
@@ -402,7 +417,7 @@ def simulate_record(out, policy, params, lrd, ann, onset, prevalence, sm, dt, bo
 # ---------------------------------------------------------------------------
 
 @njit(parallel=True, cache=True)
-def evaluate_batch(policy, P, lrd_all, ann_all, offsets, onsets, rec_keys, prevalence, sm, dt, bounds,
+def evaluate_batch(policy, P, lrd_all, ann_all, offsets, onsets, rec_keys, prior0, sm, dt, bounds,
                    m0, m1, stream_key, R, rep_block, icdf_x, icdf_y, sf_table):
     """Sum of the per-record stats over records and R replications for every candidate row of P.
 
@@ -423,7 +438,7 @@ def evaluate_batch(policy, P, lrd_all, ann_all, offsets, onsets, rec_keys, preva
         a = offsets[j]
         b = offsets[j + 1]
         state = stream_state(stream_key, 0, rec_keys[j])
-        simulate_record(first[p], policy, P[c], lrd_all[a:b], ann_all[a:b], onsets[j], prevalence, sm, dt, bounds,
+        simulate_record(first[p], policy, P[c], lrd_all[a:b], ann_all[a:b], onsets[j], prior0, sm, dt, bounds,
                         m0, m1, state, icdf_x, icdf_y, sf_table)
 
     blocks_per_pair = (R - 1 + rep_block - 1) // rep_block
@@ -452,7 +467,7 @@ def evaluate_batch(policy, P, lrd_all, ann_all, offsets, onsets, rec_keys, preva
         stop = min(task_start[t] + rep_block, R)
         for rep in range(task_start[t], stop):
             state = stream_state(stream_key, rep, rec_keys[j])
-            simulate_record(buf, policy, P[c], lrd_all[a:b], ann_all[a:b], onsets[j], prevalence, sm, dt, bounds,
+            simulate_record(buf, policy, P[c], lrd_all[a:b], ann_all[a:b], onsets[j], prior0, sm, dt, bounds,
                             m0, m1, state, icdf_x, icdf_y, sf_table)
             for s in range(N_OUT):
                 task_sum[t, s] += buf[s]

@@ -1,12 +1,15 @@
 """Command line interface.
 
+    python -m ohca segment                                (raw BECA-S1 data -> dataset.h5)
     python -m ohca participants
     python -m ohca records
     python -m ohca detect    --folds 0:0 0:1 ... | all   [--gpu 1] [--cpu]
     python -m ohca optimize  --folds all                  [--threads 16]
     python -m ohca analyze   --folds all
     python -m ohca mechanism --folds all                  [--workers 34]
-    python -m ohca all       --folds all                  (records to mechanism)
+    python -m ohca robustness --folds all
+    python -m ohca describe  --folds all
+    python -m ohca all       --folds all                  (records to describe)
 
 Every stage is resumable: valid artifacts (stamped with the configuration hash) are reused and
 missing ones are created. Folds can be spread over processes or machines with --folds.
@@ -18,7 +21,7 @@ import os
 import sys
 from pathlib import Path
 
-STAGES = ['participants', 'records', 'detect', 'optimize', 'analyze', 'mechanism', 'all']
+STAGES = ['segment', 'participants', 'records', 'detect', 'optimize', 'analyze', 'mechanism', 'robustness', 'describe', 'all']
 
 
 def main(argv=None) -> None:
@@ -48,6 +51,14 @@ def main(argv=None) -> None:
     warnings.filterwarnings('ignore', category=DeprecationWarning)
     import matplotlib
     matplotlib.use('Agg')
+
+    if args.stage == 'segment':
+        from .segmentation import build
+        seg = config.segmentation
+        build(config.paths.resolve('raw_dir'), config.paths.resolve('data_file'),
+              config.paths.resolve('results_dir') / 'population_counts.json', seg.spec(), seg.timezone,
+              seg.min_anchored, workers=min(args.workers, 12))
+        return
 
     if args.stage == 'participants':
         from .data import create_participants
@@ -80,6 +91,12 @@ def main(argv=None) -> None:
     if args.stage in ('mechanism', 'all'):
         from . import mechanism
         mechanism.run(pipeline, folds, args.workers)
+    if args.stage in ('robustness', 'all'):
+        from . import robustness
+        robustness.run(pipeline, folds)
+    if args.stage in ('describe', 'all'):
+        from . import describe
+        describe.run(pipeline, pipeline.completed_folds(folds))
 
 
 if __name__ == '__main__':

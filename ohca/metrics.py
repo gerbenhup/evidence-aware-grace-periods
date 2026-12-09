@@ -3,14 +3,19 @@
 All indicators (and the optimizer's delta-hypervolume termination) use the same space:
 
 * false-alarm rates are mapped to log10(FAR [alarms/day] + floor), with the floor
-  `objectives.far_floor_per_day` (0.01/day, the clinically negligible rate). The floor
-  keeps a rate of zero finite and is far above the rate resolution of a fold
-  (one false alarm over R replications of ~30 days of test monitoring);
+  `objectives.far_floor_per_day` (0.001/day). The floor keeps a rate of zero finite and is
+  about three times the rate resolution of a test fold (one false alarm in one of 100
+  replications of 25-36 days of test monitoring: 2.8-4.0e-4/day), so lower rates stay
+  distinguishable without one chance event dominating;
 * objectives are sign-flipped to minimisation and normalised with the fixed
   `clinical_ideal` (-> 0) and `clinical_nadir` (-> 1) from the configuration, never with
   min/max pooled over folds, so a fold's score never depends on the other folds.
 
 Hypervolume uses the normalised nadir (the clinical constraint box) as reference point.
+
+Test fronts are the validation Pareto sets re-evaluated on test data, so a few test points can
+fall outside the clinical box (or have no EMS detection, so no EMS-alert time). Every summary
+indicator and the EAF use only the test points inside the box (`in_clinical_box`).
 
 Sensitivity analysis (ObjectiveSpace.observed_range): the same transform, but each objective is
 rescaled with the minimum and maximum over the non-dominated test fronts of both policies over
@@ -97,6 +102,21 @@ class ObjectiveSpace:
         return self.normalize(np.array([[ov[n] for n in self.names] for ov in pareto_front], dtype=float).reshape(-1, len(self.names)))
 
 
+def in_clinical_box(config: Config, pareto_front: Sequence[Dict[str, float]]) -> np.ndarray:
+    """Per point: all objectives finite and between the clinical ideal and nadir (inclusive)."""
+    names = list(config.objectives.minimization)
+    F = np.array([[ov[n] for n in names] for ov in pareto_front], dtype=float).reshape(-1, len(names))
+    lo = np.array([min(config.objectives.clinical_ideal[n], config.objectives.clinical_nadir[n]) for n in names])
+    hi = np.array([max(config.objectives.clinical_ideal[n], config.objectives.clinical_nadir[n]) for n in names])
+    with np.errstate(invalid='ignore'):
+        return np.all(np.isfinite(F) & (F >= lo) & (F <= hi), axis=1)
+
+
+def box_front(config: Config, pareto_front: Sequence[Dict[str, float]]) -> List[Dict[str, float]]:
+    keep = in_clinical_box(config, pareto_front)
+    return [ov for ov, k in zip(pareto_front, keep) if k]
+
+
 def non_dominated(A: np.ndarray) -> np.ndarray:
     if len(A) == 0:
         return A
@@ -114,20 +134,6 @@ def hypervolume(A: np.ndarray) -> float:
         return 0.0
     A = np.maximum(A, 0.0)
     return float(hvwfg.wfg(np.ascontiguousarray(non_dominated(A), dtype=np.float64), np.ones(A.shape[1])))
-
-
-def max_point_share(A: np.ndarray) -> float:
-    """Largest exclusive hypervolume contribution of a single point, as a share of the
-    front's hypervolume. Values near 1 mean one point carries the indicator."""
-    A = np.maximum(A[np.all(A < 1.0, axis=1)], 0.0) if len(A) else A
-    if len(A) == 0:
-        return float('nan')
-    A = np.ascontiguousarray(non_dominated(A), dtype=np.float64)
-    ref = np.ones(A.shape[1])
-    total = hvwfg.wfg(A, ref)
-    if total <= 0 or len(A) == 1:
-        return 1.0 if total > 0 else float('nan')
-    return float(max(total - hvwfg.wfg(np.ascontiguousarray(np.delete(A, i, axis=0)), ref) for i in range(len(A))) / total)
 
 
 def r2(A: np.ndarray, weights: np.ndarray) -> float:
